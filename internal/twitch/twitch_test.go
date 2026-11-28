@@ -130,7 +130,7 @@ func TestAuthURL(t *testing.T) {
 func TestCallbackFlow(t *testing.T) {
 	m, st, _ := setup(t)
 	acc := connect(t, m, RoleStreamer)
-	if acc.Login != "somestreamer" || acc.UserID != "42" || acc.Role != RoleStreamer || len(acc.Scopes) != 4 {
+	if acc.Login != "somestreamer" || acc.UserID != "42" || acc.Role != RoleStreamer || len(acc.Scopes) != 6 {
 		t.Fatalf("account: %+v", acc)
 	}
 	if st.accs[RoleStreamer].AccessToken != "acc1" || st.accs[RoleStreamer].RefreshToken != "ref1" {
@@ -266,7 +266,7 @@ func TestAccountsNeedsReconnect(t *testing.T) {
 }
 
 func TestReconnectItems(t *testing.T) {
-	ok := Account{Role: RoleStreamer, Login: "me", Scopes: []string{"chat:read", "chat:edit", ScopeReadRedemptions, ScopeManageRedemptions}}
+	ok := Account{Role: RoleStreamer, Login: "me", Scopes: []string{"chat:read", "chat:edit", ScopeReadRedemptions, ScopeManageRedemptions, ScopeManageChatMessages, ScopeManageBans}}
 	expired := Account{Role: RoleBot, Login: "bot1", Scopes: []string{"chat:read", "chat:edit"}, LastError: "reconnect required: Invalid refresh token"}
 	if got := ReconnectItems([]Account{ok}); len(got) != 0 {
 		t.Fatalf("healthy account must not notify: %+v", got)
