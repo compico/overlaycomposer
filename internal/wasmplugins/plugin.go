@@ -68,8 +68,32 @@ type Services struct {
 	// Moderate выполняет действие модерации чата от имени стримера (chat.moderate); nil — недоступно. Вызывается синхронно,
 	// с таймаутом, чтобы плагин узнал результат.
 	Moderate func(ctx context.Context, a ModerateAction) error
+	// Channel — название и категория канала стримера, поиск категорий (twitch.channel); nil — недоступно. Вызывается синхронно.
+	Channel ChannelAPI
 	// Say пишет в чат канала стримера от имени бота (chat.send); nil — недоступно. Вызывается в отдельной горутине.
 	Say func(ctx context.Context, text, replyTo string) error
+}
+
+// Category — категория (игра) Twitch.
+type Category struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
+// ChannelInfo — название и категория канала.
+type ChannelInfo struct {
+	Title    string `json:"title"`
+	GameID   string `json:"gameId"`
+	GameName string `json:"gameName"`
+}
+
+// ChannelAPI — операции с каналом стримера; реализует Twitch-менеджер приложения. Проверку аргументов и кэш делает он же,
+// хост плагинов отвечает за право и частоту вызовов.
+type ChannelAPI interface {
+	Info(ctx context.Context) (ChannelInfo, error)
+	Update(ctx context.Context, title, gameID *string) error
+	Search(ctx context.Context, query string, first int) ([]Category, error)
+	Top(ctx context.Context) ([]Category, error)
 }
 
 // ModerateAction — действие модерации: Op — "delete" (MessageID), "timeout" (UserID, Seconds 1..1209600) или "ban" (UserID).
@@ -157,9 +181,9 @@ type Plugin struct {
 	chatTokens float64
 	chatLast   time.Time
 
-	modMu     sync.Mutex // ограничитель chat.delete/timeout/ban
-	modTokens float64
-	modLast   time.Time
+	modLim    limiter // chat.delete/timeout/ban
+	searchLim limiter // channel.categories, channel.topCategories
+	updateLim limiter // channel.update
 
 	infly chan struct{}
 	http  *http.Client
@@ -514,6 +538,10 @@ func (p *Plugin) hostCall(ctx context.Context, op string, arg []byte) []byte {
 		"timer.set": PermTimer, "timer.clear": PermTimer,
 		"events.publish":           PermPublish,
 		"chat.send":                PermChat,
+		"channel.get":              PermChannel,
+		"channel.update":           PermChannel,
+		"channel.categories":       PermChannel,
+		"channel.topCategories":    PermChannel,
 		"chat.delete":              PermChatModerate,
 		"chat.timeout":             PermChatModerate,
 		"chat.ban":                 PermChatModerate,
@@ -544,6 +572,8 @@ func (p *Plugin) hostCall(ctx context.Context, op string, arg []byte) []byte {
 		return p.opChatSend(arg)
 	case "chat.delete", "chat.timeout", "chat.ban":
 		return p.opModerate(ctx, op, arg)
+	case "channel.get", "channel.update", "channel.categories", "channel.topCategories":
+		return p.opChannel(ctx, op, arg)
 	case "http.fetch":
 		return p.opFetch(arg)
 	case "twitch.redemption.update":
@@ -720,22 +750,29 @@ const (
 
 var modIDRe = regexp.MustCompile(`^[0-9A-Za-z_-]{1,64}$`)
 
-func (p *Plugin) modAllow(now time.Time) bool {
-	p.modMu.Lock()
-	defer p.modMu.Unlock()
-	if p.modLast.IsZero() {
-		p.modTokens = modBurst
+// limiter — ведро токенов: всплеск burst, затем одно действие в every. Нулевое значение готово к работе.
+type limiter struct {
+	mu     sync.Mutex
+	tokens float64
+	last   time.Time
+}
+
+func (l *limiter) allow(now time.Time, burst int, every time.Duration) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.last.IsZero() {
+		l.tokens = float64(burst)
 	} else {
-		p.modTokens += float64(now.Sub(p.modLast)) / float64(modEvery)
-		if p.modTokens > modBurst {
-			p.modTokens = modBurst
+		l.tokens += float64(now.Sub(l.last)) / float64(every)
+		if l.tokens > float64(burst) {
+			l.tokens = float64(burst)
 		}
 	}
-	p.modLast = now
-	if p.modTokens < 1 {
+	l.last = now
+	if l.tokens < 1 {
 		return false
 	}
-	p.modTokens--
+	l.tokens--
 	return true
 }
 
@@ -775,7 +812,7 @@ func (p *Plugin) opModerate(ctx context.Context, op string, arg []byte) []byte {
 		}
 		act.Reason = a.Reason
 	}
-	if !p.modAllow(time.Now()) {
+	if !p.modLim.allow(time.Now(), modBurst, modEvery) {
 		p.log.Warn("chat moderation: rate limit exceeded, action dropped", "op", op)
 		return errOut("rate limit exceeded")
 	}
@@ -786,6 +823,87 @@ func (p *Plugin) opModerate(ctx context.Context, op string, arg []byte) []byte {
 		return errOut("%v", err)
 	}
 	return jsonOut(map[string]any{})
+}
+
+// channel.*: название и категория канала стримера, поиск категорий. Хост отвечает за право и частоту: поиск — всплеск 5, затем
+// 1 в секунду (кэш и минимальная длина запроса — в Twitch-менеджере), изменение — всплеск 3, затем 1 в 2 секунды.
+const (
+	searchBurst   = 5
+	searchEvery   = time.Second
+	updateBurst   = 3
+	updateEvery   = 2 * time.Second
+	channelWait   = 10 * time.Second
+	maxCategories = 100
+)
+
+func (p *Plugin) opChannel(ctx context.Context, op string, arg []byte) []byte {
+	if p.svc.Channel == nil {
+		return errOut("twitch is not available")
+	}
+	var a struct {
+		Title  *string `json:"title"`
+		GameID *string `json:"gameId"`
+		Query  string  `json:"query"`
+		First  int     `json:"first"`
+	}
+	if len(arg) > 0 {
+		if err := json.Unmarshal(arg, &a); err != nil {
+			return errOut("bad arguments: %v", err)
+		}
+	}
+	if a.First < 0 || a.First > maxCategories {
+		return errOut("first: 1..%d", maxCategories)
+	}
+	now := time.Now()
+	switch op {
+	case "channel.update":
+		if !p.updateLim.allow(now, updateBurst, updateEvery) {
+			return errOut("rate limit exceeded")
+		}
+	case "channel.categories", "channel.topCategories":
+		if !p.searchLim.allow(now, searchBurst, searchEvery) {
+			return errOut("rate limit exceeded")
+		}
+	}
+	ctx, cancel := context.WithTimeout(ctx, channelWait)
+	defer cancel()
+	var (
+		out any
+		err error
+	)
+	switch op {
+	case "channel.get":
+		out, err = p.svc.Channel.Info(ctx)
+	case "channel.update":
+		if err = p.svc.Channel.Update(ctx, a.Title, a.GameID); err == nil {
+			out = map[string]any{}
+		}
+	case "channel.categories":
+		var cs []Category
+		if cs, err = p.svc.Channel.Search(ctx, a.Query, a.First); err == nil {
+			out = map[string]any{"categories": nonNil(cs)}
+		}
+	case "channel.topCategories":
+		var cs []Category
+		if cs, err = p.svc.Channel.Top(ctx); err == nil {
+			if a.First > 0 && len(cs) > a.First {
+				cs = cs[:a.First]
+			}
+			out = map[string]any{"categories": nonNil(cs)}
+		}
+	}
+	if err != nil {
+		p.log.Warn("channel: operation failed", "op", op, "err", err)
+		return errOut("%v", err)
+	}
+	return jsonOut(out)
+}
+
+func nonNil(cs []Category) []Category {
+	if cs == nil {
+		return []Category{}
+	}
+	return cs
 }
 
 func (p *Plugin) opTimerSet(arg []byte) []byte {

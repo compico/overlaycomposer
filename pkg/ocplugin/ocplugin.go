@@ -40,6 +40,9 @@ const (
 	PermChatCommandRead = "chat.command.read"
 	// PermChatRead — получать все сообщения чата канала по умолчанию (OnChatMessage). Весь чат виден плагину целиком, а текст зрителей недоверенный.
 	PermChatRead = "chat.read"
+	// PermChannel — читать и менять название и категорию канала стримера, искать категории Twitch (GetChannel, UpdateChannel,
+	// SearchCategories, TopCategories). Менять канал можно, если стример подключил Twitch с правом channel:manage:broadcast.
+	PermChannel = "twitch.channel"
 	// PermChatModerate — удалять сообщения, давать timeout и бан в чате канала от имени стримера (DeleteMessage, Timeout, Ban).
 	// Нужны права Twitch moderator:manage:chat_messages и moderator:manage:banned_users: после обновления OC стример переподключает Twitch.
 	PermChatModerate = "chat.moderate"
@@ -358,7 +361,7 @@ func (p *Plugin) apiVersionNeeded() int {
 	v := apiVersion
 	needsChat := p.onChat != nil
 	for _, perm := range p.meta.Permissions {
-		needsChat = needsChat || perm == PermChatRead || perm == PermChatModerate
+		needsChat = needsChat || perm == PermChatRead || perm == PermChatModerate || perm == PermChannel
 	}
 	if needsChat && v < apiChatRead {
 		v = apiChatRead

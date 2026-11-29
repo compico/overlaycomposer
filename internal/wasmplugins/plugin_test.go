@@ -590,6 +590,131 @@ func TestChatModerate(t *testing.T) {
 	}
 }
 
+type fakeChannel struct {
+	info    ChannelInfo
+	updates []string
+	queries []string
+	fail    error
+}
+
+func (f *fakeChannel) Info(context.Context) (ChannelInfo, error) { return f.info, f.fail }
+func (f *fakeChannel) Update(_ context.Context, title, gameID *string) error {
+	t, g := "-", "-"
+	if title != nil {
+		t = *title
+	}
+	if gameID != nil {
+		g = *gameID
+	}
+	f.updates = append(f.updates, t+"|"+g)
+	return f.fail
+}
+func (f *fakeChannel) Search(_ context.Context, q string, first int) ([]Category, error) {
+	f.queries = append(f.queries, q)
+	if f.fail != nil {
+		return nil, f.fail
+	}
+	if q == "none" {
+		return nil, nil
+	}
+	return []Category{{ID: "490", Name: "Dark Souls III"}}, nil
+}
+func (f *fakeChannel) Top(context.Context) ([]Category, error) {
+	return []Category{{ID: "1", Name: "Just Chatting"}, {ID: "2", Name: "Minecraft"}, {ID: "3", Name: "Chess"}}, nil
+}
+
+func TestChannelOps(t *testing.T) {
+	meta := baseMeta("chan")
+	meta.Permissions = []string{PermChannel}
+	mod := &fakeModule{meta: meta, handler: func(*fakeInst, string, []byte) ([]byte, error) { return nil, nil }}
+	fc := &fakeChannel{info: ChannelInfo{Title: "Speedrun", GameID: "490", GameName: "Dark Souls III"}}
+	svc := Services{Channel: fc}
+	call := func(p *Plugin, op, arg string) map[string]any {
+		var m map[string]any
+		_ = json.Unmarshal(p.hostCall(context.Background(), op, []byte(arg)), &m)
+		return m
+	}
+
+	denied := newTestPlugin(t, mod, svc)
+	if m := call(denied, "channel.get", `{}`); m["error"] == nil {
+		t.Fatalf("без права канал недоступен: %v", m)
+	}
+
+	p := newTestPlugin(t, &fakeModule{meta: meta, handler: mod.handler}, svc, PermChannel)
+	if m := call(p, "channel.get", ``); m["title"] != "Speedrun" || m["gameId"] != "490" || m["gameName"] != "Dark Souls III" {
+		t.Fatalf("get: %v", m)
+	}
+	if m := call(p, "channel.update", `{"title":"New","gameId":"0"}`); m["error"] != nil || len(fc.updates) != 1 || fc.updates[0] != "New|0" {
+		t.Fatalf("update: %v %v", m, fc.updates)
+	}
+	if call(p, "channel.update", `{"gameId":"9"}`); fc.updates[1] != "-|9" {
+		t.Fatalf("название не должно меняться, если не передано: %v", fc.updates)
+	}
+	m := call(p, "channel.categories", `{"query":"dark","first":5}`)
+	cs, _ := m["categories"].([]any)
+	if len(cs) != 1 || fc.queries[0] != "dark" {
+		t.Fatalf("categories: %v %v", m, fc.queries)
+	}
+	if m := call(p, "channel.categories", `{"query":"none"}`); m["categories"] == nil {
+		t.Fatalf("пустой результат — [], а не null: %v", m)
+	}
+	m = call(p, "channel.topCategories", `{"first":2}`)
+	if cs, _ := m["categories"].([]any); len(cs) != 2 {
+		t.Fatalf("top first=2: %v", m)
+	}
+	if m := call(p, "channel.topCategories", `{"first":101}`); m["error"] == nil {
+		t.Fatalf("first > 100 должно отклоняться: %v", m)
+	}
+	if m := call(p, "channel.categories", `nope`); m["error"] == nil {
+		t.Fatalf("битые аргументы: %v", m)
+	}
+
+	// ошибка Twitch доходит до плагина как есть
+	fc.fail = errors.New("connect it again")
+	p2 := newTestPlugin(t, &fakeModule{meta: meta, handler: mod.handler}, svc, PermChannel)
+	if m := call(p2, "channel.update", `{"title":"x"}`); m["error"] != "connect it again" {
+		t.Fatalf("%v", m)
+	}
+	// без сервиса
+	p3 := newTestPlugin(t, &fakeModule{meta: meta, handler: mod.handler}, Services{}, PermChannel)
+	if m := call(p3, "channel.get", `{}`); m["error"] == nil {
+		t.Fatalf("без сервиса: %v", m)
+	}
+}
+
+func TestChannelLimits(t *testing.T) {
+	meta := baseMeta("chan")
+	meta.Permissions = []string{PermChannel}
+	mod := &fakeModule{meta: meta, handler: func(*fakeInst, string, []byte) ([]byte, error) { return nil, nil }}
+	fc := &fakeChannel{}
+	p := newTestPlugin(t, mod, Services{Channel: fc}, PermChannel)
+	run := func(op, arg string) string {
+		var m map[string]any
+		_ = json.Unmarshal(p.hostCall(context.Background(), op, []byte(arg)), &m)
+		s, _ := m["error"].(string)
+		return s
+	}
+	for i := 0; i < searchBurst+2; i++ {
+		got := run("channel.categories", `{"query":"dark"}`)
+		if (i >= searchBurst) != (got == "rate limit exceeded") {
+			t.Fatalf("поиск %d: %q", i, got)
+		}
+	}
+	if len(fc.queries) != searchBurst {
+		t.Fatalf("до Twitch дошло %d поисков, ожидалось %d", len(fc.queries), searchBurst)
+	}
+	for i := 0; i < updateBurst+1; i++ {
+		got := run("channel.update", `{"title":"x"}`)
+		if (i >= updateBurst) != (got == "rate limit exceeded") {
+			t.Fatalf("изменение %d: %q", i, got)
+		}
+	}
+	// лимиты независимы: изменение не съело поиск, чтение не ограничено
+	if got := run("channel.get", `{}`); got != "" {
+		t.Fatalf("get: %q", got)
+	}
+}
+
 func TestChatModerateIsLimited(t *testing.T) {
 	meta := baseMeta("mod")
 	meta.Permissions = []string{PermChatModerate}
