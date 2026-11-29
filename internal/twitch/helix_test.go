@@ -324,7 +324,11 @@ func TestSearchCategoriesCachesAndSkipsShortQueries(t *testing.T) {
 }
 
 func TestTopCategoriesCached(t *testing.T) {
-	m, f, _ := newRewardsManager(t)
+	m, f, st := newRewardsManager(t)
+	// Часы сдвигаются больше чем на час: токен должен жить дольше, иначе менеджер пойдёт обновлять его.
+	acc := st.accs[RoleStreamer]
+	acc.ExpiresAt = time.Now().Add(24 * time.Hour)
+	st.accs[RoleStreamer] = acc
 	ctx := context.Background()
 	now := time.Now()
 	m.now = func() time.Time { return now }
