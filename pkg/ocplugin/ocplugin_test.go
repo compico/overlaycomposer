@@ -16,6 +16,7 @@ type op struct {
 type fakeHost struct {
 	ops     []op
 	storage map[string]json.RawMessage
+	reply   map[string]string // готовые ответы хоста по имени операции
 }
 
 func useFakeHost(t *testing.T) *fakeHost {
@@ -43,6 +44,9 @@ func useFakeHost(t *testing.T) *fakeHost {
 			delete(f.storage, a["key"].(string))
 		case "log":
 			return nil
+		}
+		if r, ok := f.reply[o]; ok {
+			return []byte(r)
 		}
 		return []byte(`{}`)
 	})
@@ -417,6 +421,36 @@ func TestModerationCalls(t *testing.T) {
 	}
 }
 
+func TestChannelCalls(t *testing.T) {
+	f := useFakeHost(t)
+	f.reply = map[string]string{
+		"channel.get":           `{"title":"Speedrun","gameId":"490","gameName":"Dark Souls III"}`,
+		"channel.categories":    `{"categories":[{"id":"490","name":"Dark Souls III"}]}`,
+		"channel.topCategories": `{"categories":[]}`,
+	}
+	ci, err := GetChannel()
+	if err != nil || ci != (ChannelInfo{Title: "Speedrun", GameID: "490", GameName: "Dark Souls III"}) {
+		t.Fatalf("%v %+v", err, ci)
+	}
+	title := "New"
+	if err := UpdateChannel(ChannelUpdate{Title: &title}); err != nil {
+		t.Fatal(err)
+	}
+	if c := f.last("channel.update"); c.Arg["title"] != "New" || c.Arg["gameId"] != nil {
+		t.Fatalf("channel.update: %+v", c)
+	}
+	cs, err := SearchCategories("dark", 5)
+	if err != nil || len(cs) != 1 || cs[0].Name != "Dark Souls III" {
+		t.Fatalf("%v %+v", err, cs)
+	}
+	if c := f.last("channel.categories"); c.Arg["query"] != "dark" || c.Arg["first"] != float64(5) {
+		t.Fatalf("channel.categories: %+v", c)
+	}
+	if cs, err := TopCategories(100); err != nil || len(cs) != 0 {
+		t.Fatalf("%v %+v", err, cs)
+	}
+}
+
 func TestSayReply(t *testing.T) {
 	f := useFakeHost(t)
 	if err := SayReply("m1", "привет"); err != nil {
@@ -451,6 +485,11 @@ func TestAPIVersionNeeded(t *testing.T) {
 	mod := New(Meta{ID: "mod", Name: "M", Version: "0.1.0", Permissions: []string{PermChatModerate}})
 	if v := apiOf(mod); v != 2 {
 		t.Fatalf("модерация чата — API 2, получили %d", v)
+	}
+	current = nil
+	ch := New(Meta{ID: "ch", Name: "C", Version: "0.1.0", Permissions: []string{PermChannel}})
+	if v := apiOf(ch); v != 2 {
+		t.Fatalf("настройка канала — API 2, получили %d", v)
 	}
 	current = nil
 }

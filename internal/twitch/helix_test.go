@@ -52,6 +52,14 @@ func newHelixFake(t *testing.T) *helixFake {
 				return
 			}
 			_, _ = w.Write([]byte(`{"data":[{}]}`))
+		case r.Method == "GET" && r.URL.Path == "/helix/channels":
+			_, _ = w.Write([]byte(`{"data":[{"broadcaster_id":"42","title":"Speedrun","game_id":"490","game_name":"Dark Souls III"}]}`))
+		case r.Method == "PATCH" && r.URL.Path == "/helix/channels":
+			w.WriteHeader(204)
+		case r.Method == "GET" && r.URL.Path == "/helix/search/categories":
+			_, _ = w.Write([]byte(`{"data":[{"id":"490","name":"Dark Souls III","box_art_url":"x"},{"id":"491","name":"Dark Souls Remastered","box_art_url":"y"}]}`))
+		case r.Method == "GET" && r.URL.Path == "/helix/games/top":
+			_, _ = w.Write([]byte(`{"data":[{"id":"1","name":"Just Chatting"},{"id":"2","name":"Minecraft"}]}`))
 		case r.Method == "DELETE" && r.URL.Path == "/helix/moderation/chat":
 			w.WriteHeader(204)
 		case r.Method == "POST" && r.URL.Path == "/helix/moderation/bans":
@@ -231,5 +239,110 @@ func TestModerationNeedsScopes(t *testing.T) {
 	}
 	if err := m.Ban(context.Background(), "777", 0, ""); !errors.Is(err, ErrNeedScopes) || f.count() != 0 {
 		t.Fatalf("ожидалась ErrNeedScopes без обращения к Twitch: %v", err)
+	}
+}
+
+func TestChannelInfo(t *testing.T) {
+	m, f, _ := newRewardsManager(t) // прав на изменение не нужно
+	ci, err := m.ChannelInfo(context.Background())
+	if err != nil || ci != (ChannelInfo{Title: "Speedrun", GameID: "490", GameName: "Dark Souls III"}) {
+		t.Fatalf("%v %+v", err, ci)
+	}
+	if c := f.last(); c.Method != "GET" || !strings.Contains(c.Query, "broadcaster_id=42") {
+		t.Fatalf("%+v", c)
+	}
+}
+
+func TestUpdateChannel(t *testing.T) {
+	m, f, _ := newRewardsManager(t, ScopeManageBroadcast)
+	ctx := context.Background()
+	title, game := "  New stream  ", "490"
+	if err := m.UpdateChannel(ctx, &title, &game); err != nil {
+		t.Fatal(err)
+	}
+	c := f.last()
+	if c.Method != "PATCH" || c.Path != "/helix/channels" || c.Body["title"] != "New stream" || c.Body["game_id"] != "490" || !strings.Contains(c.Query, "broadcaster_id=42") {
+		t.Fatalf("%+v", c)
+	}
+	zero := "0" // снять категорию
+	if err := m.UpdateChannel(ctx, nil, &zero); err != nil {
+		t.Fatal(err)
+	}
+	if b := f.last().Body; b["game_id"] != "0" || b["title"] != nil {
+		t.Fatalf("тело: %+v", b)
+	}
+	n := f.count()
+	empty, long, bad := " ", strings.Repeat("я", maxTitleRunes+1), "49 0"
+	for _, a := range []struct{ t, g *string }{{nil, nil}, {&empty, nil}, {&long, nil}, {nil, &bad}} {
+		if err := m.UpdateChannel(ctx, a.t, a.g); !errors.Is(err, ErrInvalidChannel) {
+			t.Fatalf("принято: %v", err)
+		}
+	}
+	if f.count() != n {
+		t.Fatal("неверные запросы дошли до Twitch")
+	}
+	old, f2, _ := newRewardsManager(t) // подключение без права на изменение канала
+	if err := old.UpdateChannel(ctx, &title, nil); !errors.Is(err, ErrNeedScopes) || f2.count() != 0 {
+		t.Fatalf("ожидалась ErrNeedScopes без обращения к Twitch: %v", err)
+	}
+}
+
+func TestSearchCategoriesCachesAndSkipsShortQueries(t *testing.T) {
+	m, f, _ := newRewardsManager(t)
+	ctx := context.Background()
+	now := time.Now()
+	m.now = func() time.Time { return now }
+
+	for _, q := range []string{"", " ", "d"} {
+		cs, err := m.SearchCategories(ctx, q, 10)
+		if err != nil || len(cs) != 0 || cs == nil {
+			t.Fatalf("%q: %v %v", q, cs, err)
+		}
+	}
+	if f.count() != 0 {
+		t.Fatal("короткий запрос ушёл в Twitch")
+	}
+	cs, err := m.SearchCategories(ctx, "dark  souls", 10)
+	if err != nil || len(cs) != 2 || cs[0].Name != "Dark Souls III" {
+		t.Fatalf("%v %+v", err, cs)
+	}
+	c := f.last()
+	if c.Path != "/helix/search/categories" || !strings.Contains(c.Query, "query=dark+souls") || !strings.Contains(c.Query, "first=10") || strings.Contains(c.Query, "broadcaster_id") {
+		t.Fatalf("%+v", c)
+	}
+	// тот же запрос в другом регистре и с лишними пробелами — из кэша
+	if _, err := m.SearchCategories(ctx, " Dark Souls ", 10); err != nil || f.count() != 1 {
+		t.Fatalf("кэш не сработал: %v, запросов %d", err, f.count())
+	}
+	now = now.Add(searchCacheTTL + time.Second) // кэш протух
+	if _, err := m.SearchCategories(ctx, "dark souls", 10); err != nil || f.count() != 2 {
+		t.Fatalf("протухший кэш: %v, запросов %d", err, f.count())
+	}
+	if _, err := m.SearchCategories(ctx, strings.Repeat("a", maxSearchRunes+1), 10); !errors.Is(err, ErrInvalidChannel) {
+		t.Fatalf("слишком длинный запрос принят: %v", err)
+	}
+}
+
+func TestTopCategoriesCached(t *testing.T) {
+	m, f, st := newRewardsManager(t)
+	// Часы сдвигаются больше чем на час: токен должен жить дольше, иначе менеджер пойдёт обновлять его.
+	acc := st.accs[RoleStreamer]
+	acc.ExpiresAt = time.Now().Add(24 * time.Hour)
+	st.accs[RoleStreamer] = acc
+	ctx := context.Background()
+	now := time.Now()
+	m.now = func() time.Time { return now }
+	for i := 0; i < 3; i++ {
+		cs, err := m.TopCategories(ctx)
+		if err != nil || len(cs) != 2 || cs[1].Name != "Minecraft" {
+			t.Fatalf("%v %+v", err, cs)
+		}
+	}
+	if f.count() != 1 || !strings.Contains(f.last().Query, "first=100") {
+		t.Fatalf("запросов %d: %+v", f.count(), f.last())
+	}
+	now = now.Add(topCacheTTL + time.Second)
+	if _, err := m.TopCategories(ctx); err != nil || f.count() != 2 {
+		t.Fatalf("после TTL: %v, запросов %d", err, f.count())
 	}
 }

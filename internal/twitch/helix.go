@@ -10,7 +10,10 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
+	"sync"
+	"time"
 	"unicode/utf8"
 )
 
@@ -33,6 +36,7 @@ var ErrNeedScopes = errors.New("streamer account needs new Twitch permissions: c
 const (
 	ScopeManageChatMessages = "moderator:manage:chat_messages"
 	ScopeManageBans         = "moderator:manage:banned_users"
+	ScopeManageBroadcast    = "channel:manage:broadcast" // название и категория канала
 )
 
 var redemptionScopes = []string{ScopeReadRedemptions, ScopeManageRedemptions}
@@ -93,7 +97,7 @@ func (m *Manager) helixWith(ctx context.Context, need []string, method, path str
 	if q == nil {
 		q = url.Values{}
 	}
-	if q.Get("broadcaster_id") == "" && !strings.HasPrefix(path, "/helix/eventsub/") {
+	if q.Get("broadcaster_id") == "" && !strings.HasPrefix(path, "/helix/eventsub/") && !strings.HasPrefix(path, "/helix/search/") && !strings.HasPrefix(path, "/helix/games/") {
 		q.Set("broadcaster_id", userID)
 	}
 	if strings.HasPrefix(path, "/helix/moderation/") && q.Get("moderator_id") == "" {
@@ -283,4 +287,162 @@ func (m *Manager) Ban(ctx context.Context, userID string, seconds int, reason st
 		data["reason"] = reason
 	}
 	return m.helixWith(ctx, moderationScopesBans, http.MethodPost, "/helix/moderation/bans", nil, map[string]any{"data": data}, nil)
+}
+
+// ---- название и категория канала ----
+
+// ChannelInfo — название и категория канала стримера.
+type ChannelInfo struct {
+	Title    string `json:"title"`
+	GameID   string `json:"gameId"`
+	GameName string `json:"gameName"`
+}
+
+// Category — категория (игра) Twitch.
+type Category struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
+// Пределы Twitch и наши: название канала — до 140 символов; запрос поиска — не короче 2 и не длиннее 100 символов.
+const (
+	maxTitleRunes     = 140
+	minSearchRunes    = 2
+	maxSearchRunes    = 100
+	maxCategories     = 100
+	searchCacheTTL    = 10 * time.Minute
+	topCacheTTL       = time.Hour
+	searchCacheMaxLen = 256
+)
+
+// ErrInvalidChannel — неверные аргументы настройки канала.
+var ErrInvalidChannel = errors.New("invalid channel request")
+
+var gameIDRe = regexp.MustCompile(`^[0-9]{1,20}$`)
+
+type catEntry struct {
+	at   time.Time
+	list []Category
+}
+
+type catCache struct {
+	mu     sync.Mutex
+	search map[string]catEntry
+	top    catEntry
+}
+
+// ChannelInfo возвращает название и категорию канала стримера. Отдельных прав Twitch не требует.
+func (m *Manager) ChannelInfo(ctx context.Context) (ChannelInfo, error) {
+	var out struct {
+		Data []struct {
+			Title    string `json:"title"`
+			GameID   string `json:"game_id"`
+			GameName string `json:"game_name"`
+		} `json:"data"`
+	}
+	if err := m.helixWith(ctx, nil, http.MethodGet, "/helix/channels", nil, nil, &out); err != nil {
+		return ChannelInfo{}, err
+	}
+	if len(out.Data) == 0 {
+		return ChannelInfo{}, errors.New("channel not found")
+	}
+	d := out.Data[0]
+	return ChannelInfo{Title: d.Title, GameID: d.GameID, GameName: d.GameName}, nil
+}
+
+// UpdateChannel меняет название (title != nil) и/или категорию (gameID != nil; "0" — снять категорию).
+func (m *Manager) UpdateChannel(ctx context.Context, title, gameID *string) error {
+	body := map[string]any{}
+	if title != nil {
+		t := strings.TrimSpace(*title)
+		if t == "" || utf8.RuneCountInString(t) > maxTitleRunes {
+			return fmt.Errorf("%w: title is 1..%d characters", ErrInvalidChannel, maxTitleRunes)
+		}
+		body["title"] = t
+	}
+	if gameID != nil {
+		if !gameIDRe.MatchString(*gameID) {
+			return fmt.Errorf("%w: category id", ErrInvalidChannel)
+		}
+		body["game_id"] = *gameID
+	}
+	if len(body) == 0 {
+		return fmt.Errorf("%w: nothing to change", ErrInvalidChannel)
+	}
+	return m.helixWith(ctx, []string{ScopeManageBroadcast}, http.MethodPatch, "/helix/channels", nil, body, nil)
+}
+
+type categoriesResp struct {
+	Data []Category `json:"data"`
+}
+
+// SearchCategories ищет категории Twitch: по началу слов, с допуском опечаток (аббревиатуры Twitch не понимает).
+// Запрос короче minSearchRunes в Twitch не уходит; одинаковые запросы обслуживает кэш (searchCacheTTL).
+func (m *Manager) SearchCategories(ctx context.Context, query string, first int) ([]Category, error) {
+	q := strings.Join(strings.Fields(query), " ")
+	n := utf8.RuneCountInString(q)
+	if n < minSearchRunes {
+		return []Category{}, nil
+	}
+	if n > maxSearchRunes {
+		return nil, fmt.Errorf("%w: query is too long", ErrInvalidChannel)
+	}
+	if first < 1 || first > maxCategories {
+		first = 20
+	}
+	key := strings.ToLower(q) + "|" + strconv.Itoa(first)
+	now := m.now()
+	m.cats.mu.Lock()
+	if e, ok := m.cats.search[key]; ok && now.Sub(e.at) < searchCacheTTL {
+		m.cats.mu.Unlock()
+		return e.list, nil
+	}
+	m.cats.mu.Unlock()
+	var out categoriesResp
+	v := url.Values{"query": {q}, "first": {strconv.Itoa(first)}}
+	if err := m.helixWith(ctx, nil, http.MethodGet, "/helix/search/categories", v, nil, &out); err != nil {
+		return nil, err
+	}
+	if out.Data == nil {
+		out.Data = []Category{}
+	}
+	m.cats.mu.Lock()
+	if m.cats.search == nil {
+		m.cats.search = map[string]catEntry{}
+	}
+	if len(m.cats.search) >= searchCacheMaxLen { // простая очистка: сначала протухшие, потом всё
+		for k, e := range m.cats.search {
+			if now.Sub(e.at) >= searchCacheTTL {
+				delete(m.cats.search, k)
+			}
+		}
+		if len(m.cats.search) >= searchCacheMaxLen {
+			m.cats.search = map[string]catEntry{}
+		}
+	}
+	m.cats.search[key] = catEntry{at: now, list: out.Data}
+	m.cats.mu.Unlock()
+	return out.Data, nil
+}
+
+// TopCategories — самые популярные категории (до 100): каталог для нечёткого поиска. Кэшируется на topCacheTTL.
+func (m *Manager) TopCategories(ctx context.Context) ([]Category, error) {
+	now := m.now()
+	m.cats.mu.Lock()
+	if e := m.cats.top; e.list != nil && now.Sub(e.at) < topCacheTTL {
+		m.cats.mu.Unlock()
+		return e.list, nil
+	}
+	m.cats.mu.Unlock()
+	var out categoriesResp
+	if err := m.helixWith(ctx, nil, http.MethodGet, "/helix/games/top", url.Values{"first": {strconv.Itoa(maxCategories)}}, nil, &out); err != nil {
+		return nil, err
+	}
+	if out.Data == nil {
+		out.Data = []Category{}
+	}
+	m.cats.mu.Lock()
+	m.cats.top = catEntry{at: now, list: out.Data}
+	m.cats.mu.Unlock()
+	return out.Data, nil
 }

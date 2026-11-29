@@ -527,6 +527,7 @@ func openWasmPlugins(p paths.Paths, kvSvc *kv.Service, tw *twitch.Manager, chatS
 	return wasmplugins.NewManager(context.Background(), wasmplugins.Options{
 		Engine: eng, Dirs: dirs, State: state,
 		Services: wasmplugins.Services{Storage: wasmplugins.KVStorage{S: kvSvc}, Redeem: tw.UpdateRedemption, Log: slog.Default(), Events: bus,
+			Channel: channelAPI{tw},
 			Moderate: func(ctx context.Context, a wasmplugins.ModerateAction) error {
 				switch a.Op {
 				case "delete":
@@ -543,4 +544,32 @@ func openWasmPlugins(p paths.Paths, kvSvc *kv.Service, tw *twitch.Manager, chatS
 			}},
 		Reserved: func(id string) bool { _, ok := reg.Get(id); return ok },
 	}), dirs
+}
+
+// channelAPI — Twitch-менеджер в виде wasmplugins.ChannelAPI (типы категорий разные пакеты, поэтому копируем).
+type channelAPI struct{ tw *twitch.Manager }
+
+func (c channelAPI) Info(ctx context.Context) (wasmplugins.ChannelInfo, error) {
+	i, err := c.tw.ChannelInfo(ctx)
+	return wasmplugins.ChannelInfo(i), err
+}
+
+func (c channelAPI) Update(ctx context.Context, title, gameID *string) error {
+	return c.tw.UpdateChannel(ctx, title, gameID)
+}
+
+func (c channelAPI) Search(ctx context.Context, query string, first int) ([]wasmplugins.Category, error) {
+	return convCategories(c.tw.SearchCategories(ctx, query, first))
+}
+
+func (c channelAPI) Top(ctx context.Context) ([]wasmplugins.Category, error) {
+	return convCategories(c.tw.TopCategories(ctx))
+}
+
+func convCategories(in []twitch.Category, err error) ([]wasmplugins.Category, error) {
+	out := make([]wasmplugins.Category, len(in))
+	for i, c := range in {
+		out[i] = wasmplugins.Category(c)
+	}
+	return out, err
 }

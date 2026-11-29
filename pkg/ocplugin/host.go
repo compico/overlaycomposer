@@ -163,6 +163,70 @@ func Ban(userID, reason string) error {
 	return err
 }
 
+// ---- канал стримера (PermChannel) ----
+
+// Category — категория (игра) Twitch.
+type Category struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
+// ChannelInfo — название и категория канала стримера.
+type ChannelInfo struct {
+	Title    string `json:"title"`
+	GameID   string `json:"gameId"`
+	GameName string `json:"gameName"`
+}
+
+// ChannelUpdate — что изменить в канале: nil-поле не меняется. GameID "0" снимает категорию. Название: 1…140 символов.
+type ChannelUpdate struct {
+	Title  *string `json:"title,omitempty"`
+	GameID *string `json:"gameId,omitempty"`
+}
+
+// GetChannel возвращает название и категорию канала стримера.
+func GetChannel() (ChannelInfo, error) {
+	var ci ChannelInfo
+	raw, err := call("channel.get", map[string]any{})
+	if err != nil {
+		return ci, err
+	}
+	return ci, json.Unmarshal(raw, &ci)
+}
+
+// UpdateChannel меняет название и/или категорию канала. Нужно право Twitch channel:manage:broadcast (стример переподключает
+// Twitch после обновления OC). Не чаще трёх раз подряд, затем раз в 2 секунды.
+func UpdateChannel(u ChannelUpdate) error {
+	_, err := call("channel.update", u)
+	return err
+}
+
+func categories(op string, arg map[string]any) ([]Category, error) {
+	raw, err := call(op, arg)
+	if err != nil {
+		return nil, err
+	}
+	var out struct {
+		Categories []Category `json:"categories"`
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, err
+	}
+	return out.Categories, nil
+}
+
+// SearchCategories ищет категории Twitch (до first, по умолчанию 20, не больше 100). Twitch ищет по началу слов и терпим к
+// опечаткам, но не понимает аббревиатур («ds»). Запрос короче двух символов даёт пустой список без обращения к Twitch;
+// одинаковые запросы хост берёт из кэша. Лимит: всплеск 5, затем 1 в секунду — не вызывайте на каждый символ, используйте debounce.
+func SearchCategories(query string, first int) ([]Category, error) {
+	return categories("channel.categories", map[string]any{"query": query, "first": first})
+}
+
+// TopCategories — самые популярные категории Twitch (first, до 100): каталог для собственного нечёткого поиска. Хост кэширует его на час.
+func TopCategories(first int) ([]Category, error) {
+	return categories("channel.topCategories", map[string]any{"first": first})
+}
+
 // ---- сеть (PermNetHTTP) ----
 
 // FetchRequest — исходящий HTTP-запрос. В локальную сеть ходить нельзя.
