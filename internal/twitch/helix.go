@@ -296,12 +296,14 @@ type ChannelInfo struct {
 	Title    string `json:"title"`
 	GameID   string `json:"gameId"`
 	GameName string `json:"gameName"`
+	BoxArt   string `json:"boxArt"` // картинка текущей категории; пусто, если узнать не удалось
 }
 
 // Category — категория (игра) Twitch.
 type Category struct {
-	ID   string `json:"id"`
-	Name string `json:"name"`
+	ID     string `json:"id"`
+	Name   string `json:"name"`
+	BoxArt string `json:"boxArt"` // превью (обложка) категории; пусто, если Twitch её не прислал
 }
 
 // Пределы Twitch и наши: название канала — до 140 символов; запрос поиска — не короче 2 и не длиннее 100 символов.
@@ -329,6 +331,7 @@ type catCache struct {
 	mu     sync.Mutex
 	search map[string]catEntry
 	top    catEntry
+	art    map[string]string // id категории → картинка (для текущей категории канала)
 }
 
 // ChannelInfo возвращает название и категорию канала стримера. Отдельных прав Twitch не требует.
@@ -347,7 +350,35 @@ func (m *Manager) ChannelInfo(ctx context.Context) (ChannelInfo, error) {
 		return ChannelInfo{}, errors.New("channel not found")
 	}
 	d := out.Data[0]
-	return ChannelInfo{Title: d.Title, GameID: d.GameID, GameName: d.GameName}, nil
+	return ChannelInfo{Title: d.Title, GameID: d.GameID, GameName: d.GameName, BoxArt: m.boxArtOf(ctx, d.GameID)}, nil
+}
+
+// boxArtOf — картинка категории по id. Запоминается (категорий у стримера единицы), ошибки не мешают: просто без картинки.
+func (m *Manager) boxArtOf(ctx context.Context, gameID string) string {
+	if !gameIDRe.MatchString(gameID) || gameID == "0" {
+		return ""
+	}
+	m.cats.mu.Lock()
+	if a, ok := m.cats.art[gameID]; ok {
+		m.cats.mu.Unlock()
+		return a
+	}
+	m.cats.mu.Unlock()
+	var out categoriesResp
+	if err := m.helixWith(ctx, nil, http.MethodGet, "/helix/games", url.Values{"id": {gameID}}, nil, &out); err != nil {
+		return ""
+	}
+	art := ""
+	if l := out.list(); len(l) > 0 {
+		art = l[0].BoxArt
+	}
+	m.cats.mu.Lock()
+	if m.cats.art == nil || len(m.cats.art) >= searchCacheMaxLen {
+		m.cats.art = map[string]string{}
+	}
+	m.cats.art[gameID] = art
+	m.cats.mu.Unlock()
+	return art
 }
 
 // UpdateChannel меняет название (title != nil) и/или категорию (gameID != nil; "0" — снять категорию).
@@ -372,8 +403,39 @@ func (m *Manager) UpdateChannel(ctx context.Context, title, gameID *string) erro
 	return m.helixWith(ctx, []string{ScopeManageBroadcast}, http.MethodPatch, "/helix/channels", nil, body, nil)
 }
 
+// catWire — категория в ответе Twitch.
+type catWire struct {
+	ID     string `json:"id"`
+	Name   string `json:"name"`
+	BoxArt string `json:"box_art_url"`
+}
+
 type categoriesResp struct {
-	Data []Category `json:"data"`
+	Data []catWire `json:"data"`
+}
+
+func (r categoriesResp) list() []Category {
+	out := make([]Category, len(r.Data))
+	for i, c := range r.Data {
+		out[i] = Category{ID: c.ID, Name: c.Name, BoxArt: boxArtURL(c.BoxArt)}
+	}
+	return out
+}
+
+const (
+	boxArtHost = "https://static-cdn.jtvnw.net/"
+	boxArtSize = "104x144" // в 2 раза больше показываемого (52x72) — чётко на HiDPI
+)
+
+var boxArtSizeRe = regexp.MustCompile(`-\d+x\d+(\.[A-Za-z]+)$`)
+
+// boxArtURL приводит адрес картинки Twitch к единому размеру. Чужие адреса отбрасываются: виджет грузит картинку как есть.
+func boxArtURL(u string) string {
+	u = strings.ReplaceAll(u, "{width}x{height}", boxArtSize)
+	if !strings.HasPrefix(u, boxArtHost) {
+		return ""
+	}
+	return boxArtSizeRe.ReplaceAllString(u, "-"+boxArtSize+"$1")
 }
 
 // SearchCategories ищет категории Twitch: по началу слов, с допуском опечаток (аббревиатуры Twitch не понимает).
@@ -403,9 +465,7 @@ func (m *Manager) SearchCategories(ctx context.Context, query string, first int)
 	if err := m.helixWith(ctx, nil, http.MethodGet, "/helix/search/categories", v, nil, &out); err != nil {
 		return nil, err
 	}
-	if out.Data == nil {
-		out.Data = []Category{}
-	}
+	list := out.list()
 	m.cats.mu.Lock()
 	if m.cats.search == nil {
 		m.cats.search = map[string]catEntry{}
@@ -420,9 +480,9 @@ func (m *Manager) SearchCategories(ctx context.Context, query string, first int)
 			m.cats.search = map[string]catEntry{}
 		}
 	}
-	m.cats.search[key] = catEntry{at: now, list: out.Data}
+	m.cats.search[key] = catEntry{at: now, list: list}
 	m.cats.mu.Unlock()
-	return out.Data, nil
+	return list, nil
 }
 
 // TopCategories — самые популярные категории (до 100): каталог для нечёткого поиска. Кэшируется на topCacheTTL.
@@ -438,11 +498,9 @@ func (m *Manager) TopCategories(ctx context.Context) ([]Category, error) {
 	if err := m.helixWith(ctx, nil, http.MethodGet, "/helix/games/top", url.Values{"first": {strconv.Itoa(maxCategories)}}, nil, &out); err != nil {
 		return nil, err
 	}
-	if out.Data == nil {
-		out.Data = []Category{}
-	}
+	list := out.list()
 	m.cats.mu.Lock()
-	m.cats.top = catEntry{at: now, list: out.Data}
+	m.cats.top = catEntry{at: now, list: list}
 	m.cats.mu.Unlock()
-	return out.Data, nil
+	return list, nil
 }

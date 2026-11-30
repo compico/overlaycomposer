@@ -167,9 +167,9 @@ OC читает чат канала по умолчанию (из настрое
 | `twitch.redemption.update` | `{"rewardId","id","status":"FULFILLED"\|"CANCELED"}` | `{}` | `twitch.redemption` |
 | `events.publish` | `{"topic","data","retain"}` | `{}` | `events.publish` |
 | `chat.send` | `{"text","replyTo"?}` | `{}` | `chat.send` |
-| `channel.get` | — | `{"title","gameId","gameName"}` | `twitch.channel` |
+| `channel.get` | — | `{"title","gameId","gameName","boxArt"}` — `boxArt`: https-картинка категории, может быть пустой | `twitch.channel` |
 | `channel.update` | `{"title"?,"gameId"?}` — название 1…140 символов, `gameId` — число, `"0"` снимает категорию | `{}` | `twitch.channel` |
-| `channel.categories` | `{"query","first"?}` — запрос от 2 символов, `first` 1…100 (по умолчанию 20) | `{"categories":[{"id","name"}]}` | `twitch.channel` |
+| `channel.categories` | `{"query","first"?}` — запрос от 2 символов, `first` 1…100 (по умолчанию 20) | `{"categories":[{"id","name","boxArt"}]}` | `twitch.channel` |
 | `channel.topCategories` | `{"first"?}` — до 100 | `{"categories":[…]}` | `twitch.channel` |
 | `chat.delete` | `{"messageId"}` | `{}` | `chat.moderate` |
 | `chat.timeout` | `{"userId","seconds","reason"?}` — 1…1209600 с | `{}` | `chat.moderate` |

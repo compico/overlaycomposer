@@ -76,8 +76,9 @@ type Services struct {
 
 // Category — категория (игра) Twitch.
 type Category struct {
-	ID   string `json:"id"`
-	Name string `json:"name"`
+	ID     string `json:"id"`
+	Name   string `json:"name"`
+	BoxArt string `json:"boxArt"`
 }
 
 // ChannelInfo — название и категория канала.
@@ -85,6 +86,7 @@ type ChannelInfo struct {
 	Title    string `json:"title"`
 	GameID   string `json:"gameId"`
 	GameName string `json:"gameName"`
+	BoxArt   string `json:"boxArt"`
 }
 
 // ChannelAPI — операции с каналом стримера; реализует Twitch-менеджер приложения. Проверку аргументов и кэш делает он же,
