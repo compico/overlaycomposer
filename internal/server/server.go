@@ -172,6 +172,9 @@ func httpText(code int) string {
 func (s *Server) OverlayURL() string { return s.baseURL() + "/overlay" }
 func (s *Server) EditorURL() string  { return s.baseURL() + "/editor" }
 
+// AppURL — адрес, который открывается при запуске: Dashboard (окно управления стримом), из него в редактор ведёт ссылка.
+func (s *Server) AppURL() string { return s.baseURL() + "/" }
+
 func (s *Server) baseURL() string {
 	h := s.d.Running.Host
 	if h == "0.0.0.0" || h == "::" || h == "" {
