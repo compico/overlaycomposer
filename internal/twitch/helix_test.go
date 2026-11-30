@@ -57,9 +57,11 @@ func newHelixFake(t *testing.T) *helixFake {
 		case r.Method == "PATCH" && r.URL.Path == "/helix/channels":
 			w.WriteHeader(204)
 		case r.Method == "GET" && r.URL.Path == "/helix/search/categories":
-			_, _ = w.Write([]byte(`{"data":[{"id":"490","name":"Dark Souls III","box_art_url":"x"},{"id":"491","name":"Dark Souls Remastered","box_art_url":"y"}]}`))
+			_, _ = w.Write([]byte(`{"data":[{"id":"490","name":"Dark Souls III","box_art_url":"https://static-cdn.jtvnw.net/ttv-boxart/490-52x72.jpg"},{"id":"491","name":"Dark Souls Remastered","box_art_url":"https://evil.example/a.jpg"}]}`))
 		case r.Method == "GET" && r.URL.Path == "/helix/games/top":
-			_, _ = w.Write([]byte(`{"data":[{"id":"1","name":"Just Chatting"},{"id":"2","name":"Minecraft"}]}`))
+			_, _ = w.Write([]byte(`{"data":[{"id":"1","name":"Just Chatting","box_art_url":"https://static-cdn.jtvnw.net/ttv-boxart/1-{width}x{height}.jpg"},{"id":"2","name":"Minecraft"}]}`))
+		case r.Method == "GET" && r.URL.Path == "/helix/games":
+			_, _ = w.Write([]byte(`{"data":[{"id":"490","name":"Dark Souls III","box_art_url":"https://static-cdn.jtvnw.net/ttv-boxart/490-{width}x{height}.jpg"}]}`))
 		case r.Method == "DELETE" && r.URL.Path == "/helix/moderation/chat":
 			w.WriteHeader(204)
 		case r.Method == "POST" && r.URL.Path == "/helix/moderation/bans":
@@ -244,12 +246,17 @@ func TestModerationNeedsScopes(t *testing.T) {
 
 func TestChannelInfo(t *testing.T) {
 	m, f, _ := newRewardsManager(t) // прав на изменение не нужно
+	want := ChannelInfo{Title: "Speedrun", GameID: "490", GameName: "Dark Souls III", BoxArt: "https://static-cdn.jtvnw.net/ttv-boxart/490-104x144.jpg"}
 	ci, err := m.ChannelInfo(context.Background())
-	if err != nil || ci != (ChannelInfo{Title: "Speedrun", GameID: "490", GameName: "Dark Souls III"}) {
+	if err != nil || ci != want {
 		t.Fatalf("%v %+v", err, ci)
 	}
-	if c := f.last(); c.Method != "GET" || !strings.Contains(c.Query, "broadcaster_id=42") {
+	if c := f.last(); c.Path != "/helix/games" || !strings.Contains(c.Query, "id=490") {
 		t.Fatalf("%+v", c)
+	}
+	n := f.count()
+	if ci, err := m.ChannelInfo(context.Background()); err != nil || ci != want || f.count() != n+1 { // картинка из кэша: только запрос канала
+		t.Fatalf("%v %+v, запросов %d (было %d)", err, ci, f.count(), n)
 	}
 }
 
@@ -334,7 +341,7 @@ func TestTopCategoriesCached(t *testing.T) {
 	m.now = func() time.Time { return now }
 	for i := 0; i < 3; i++ {
 		cs, err := m.TopCategories(ctx)
-		if err != nil || len(cs) != 2 || cs[1].Name != "Minecraft" {
+		if err != nil || len(cs) != 2 || cs[1].Name != "Minecraft" || cs[0].BoxArt != "https://static-cdn.jtvnw.net/ttv-boxart/1-104x144.jpg" || cs[1].BoxArt != "" {
 			t.Fatalf("%v %+v", err, cs)
 		}
 	}
@@ -344,5 +351,19 @@ func TestTopCategoriesCached(t *testing.T) {
 	now = now.Add(topCacheTTL + time.Second)
 	if _, err := m.TopCategories(ctx); err != nil || f.count() != 2 {
 		t.Fatalf("после TTL: %v, запросов %d", err, f.count())
+	}
+}
+
+func TestBoxArtURL(t *testing.T) {
+	for in, want := range map[string]string{
+		"https://static-cdn.jtvnw.net/ttv-boxart/1-{width}x{height}.jpg": "https://static-cdn.jtvnw.net/ttv-boxart/1-104x144.jpg",
+		"https://static-cdn.jtvnw.net/ttv-boxart/1_IGDB-52x72.jpg":       "https://static-cdn.jtvnw.net/ttv-boxart/1_IGDB-104x144.jpg",
+		"https://evil.example/a-52x72.jpg":                               "",
+		"http://static-cdn.jtvnw.net/a-52x72.jpg":                        "",
+		"": "",
+	} {
+		if got := boxArtURL(in); got != want {
+			t.Errorf("%q: %q, ожидалось %q", in, got, want)
+		}
 	}
 }

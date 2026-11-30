@@ -167,8 +167,9 @@ func Ban(userID, reason string) error {
 
 // Category — категория (игра) Twitch.
 type Category struct {
-	ID   string `json:"id"`
-	Name string `json:"name"`
+	ID     string `json:"id"`
+	Name   string `json:"name"`
+	BoxArt string `json:"boxArt"` // превью категории (https); пусто, если нет
 }
 
 // ChannelInfo — название и категория канала стримера.
@@ -176,6 +177,7 @@ type ChannelInfo struct {
 	Title    string `json:"title"`
 	GameID   string `json:"gameId"`
 	GameName string `json:"gameName"`
+	BoxArt   string `json:"boxArt"` // превью текущей категории; пусто, если нет
 }
 
 // ChannelUpdate — что изменить в канале: nil-поле не меняется. GameID "0" снимает категорию. Название: 1…140 символов.
