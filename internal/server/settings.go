@@ -11,6 +11,7 @@ import (
 	"github.com/compico/overlaycomposer/internal/bundle"
 	"github.com/compico/overlaycomposer/internal/bundle/content"
 	"github.com/compico/overlaycomposer/internal/config"
+	"github.com/compico/overlaycomposer/internal/dashboard"
 	"github.com/compico/overlaycomposer/internal/deck"
 	"github.com/compico/overlaycomposer/internal/market"
 	"github.com/compico/overlaycomposer/internal/wasmplugins"
@@ -53,6 +54,7 @@ func (s *Server) settingsSections() []bundle.Section {
 			}
 			return nil
 		}, PluginKnown: func(id string) bool { return s.d.Wasm != nil && s.d.Wasm.Has(id) }},
+		&content.Dashboard{Store: s.dashboardBundleStore(), WidgetKnown: s.dashboardWidgetKnown},
 		&content.Layouts{Store: s.d.Store, Sources: s.d.Store,
 			Default: func() string { id, _ := s.d.Store.DefaultLayoutID(); return id },
 			Changed: func(ids []string) {
@@ -158,6 +160,39 @@ func (d deckBundleStore) Save(l deck.Layout) error {
 	}
 	d.s.deckPoke()
 	return nil
+}
+
+// dashboardBundleStore — раскладка Dashboard для секции настроек: под тем же замком и с тем же счётчиком ревизий, что и у страницы Dashboard.
+type dashboardBundleStore struct{ s *Server }
+
+func (s *Server) dashboardBundleStore() content.DashboardStore { return dashboardBundleStore{s} }
+
+func (d dashboardBundleStore) Layout() (dashboard.Layout, bool) {
+	d.s.dashMu.Lock()
+	defer d.s.dashMu.Unlock()
+	return d.s.dashboardLayout()
+}
+
+func (d dashboardBundleStore) Save(l dashboard.Layout) error {
+	d.s.dashMu.Lock()
+	defer d.s.dashMu.Unlock()
+	cur, _ := d.s.dashboardLayout()
+	l.Rev = cur.Rev + 1 // выше текущей ревизии: открытая страница перечитает раскладку
+	raw, err := json.Marshal(l)
+	if err != nil {
+		return err
+	}
+	return d.s.d.Store.SetSetting(dashboardLayoutKey, string(raw))
+}
+
+// dashboardWidgetKnown — есть ли виджет плагина с областью dashboard (для предупреждений при импорте).
+func (s *Server) dashboardWidgetKnown(plugin, widget string) bool {
+	for _, w := range s.dashboardWidgets() {
+		if w.Plugin == plugin && w.Widget == widget {
+			return true
+		}
+	}
+	return false
 }
 
 // sourcePluginSettings проверяет настройки источника-плагина по манифесту (как при создании источника); known=false — плагина нет.
