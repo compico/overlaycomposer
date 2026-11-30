@@ -17,6 +17,7 @@ type Handlers struct {
 	Tooltip   string
 	Autostart *bool // nil — пункт не показываем
 
+	OnOpenDashboard   func()
 	OnOpenEditor      func()
 	OnOpenData        func()
 	OnToggleAutostart func()
@@ -52,6 +53,7 @@ func (t *Tray) Run(ready func()) {
 		systray.SetTitle(t.h.Title)
 		systray.SetTooltip(t.h.Tooltip)
 
+		dash := systray.AddMenuItem("Открыть Dashboard", "")
 		open := systray.AddMenuItem("Открыть редактор", "")
 		data := systray.AddMenuItem("Открыть папку с данными", "")
 		if t.h.Autostart != nil {
@@ -78,6 +80,8 @@ func (t *Tray) Run(ready func()) {
 			}
 			for {
 				select {
+				case <-dash.ClickedCh:
+					call(t.h.OnOpenDashboard)
 				case <-open.ClickedCh:
 					call(t.h.OnOpenEditor)
 				case <-data.ClickedCh:

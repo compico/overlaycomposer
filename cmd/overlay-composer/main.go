@@ -86,9 +86,9 @@ func run() int {
 
 	// Быстрая проверка «уже запущено»: если порт занят нашим приложением — просто открываем редактор.
 	if ours(cfgStore.Get().Host, cfgStore.Get().Port) {
-		slog.Info("приложение уже запущено — открываю редактор")
+		slog.Info("приложение уже запущено — открываю Dashboard")
 		if !*autostart {
-			_ = platform.OpenTarget(editorURL(cfgStore.Get()))
+			_ = platform.OpenTarget(appURL(cfgStore.Get()))
 		}
 		return 0
 	}
@@ -291,7 +291,7 @@ func run() int {
 			cfg.Host, cfg.Port, err, p.ConfigFile))
 		return 1
 	}
-	slog.Info("сервер запущен", "editor", srv.EditorURL(), "overlay", srv.OverlayURL())
+	slog.Info("сервер запущен", "app", srv.AppURL(), "editor", srv.EditorURL(), "overlay", srv.OverlayURL())
 	if cfg.Host != "127.0.0.1" && cfg.Host != "localhost" {
 		slog.Warn("сервер доступен не только с этого компьютера, а авторизации в MVP нет")
 	}
@@ -316,11 +316,13 @@ func run() int {
 		shutdown()
 	}()
 
-	openEditor := func() {
-		if err := platform.OpenTarget(srv.EditorURL()); err != nil {
+	open := func(url string) {
+		if err := platform.OpenTarget(url); err != nil {
 			slog.Warn("не удалось открыть браузер", "err", err)
 		}
 	}
+	openDashboard := func() { open(srv.AppURL()) }
+	openEditor := func() { open(srv.EditorURL()) }
 	first := !*autostart && !*noOpen
 
 	// Запрос версии — в самом конце запуска, когда всё остальное уже поднялось (при падении раньше его не будет),
@@ -393,16 +395,17 @@ func run() int {
 
 	if *noTray {
 		if first {
-			openEditor()
+			openDashboard()
 		}
 		<-quit
 	} else {
 		tr = tray.New(tray.Handlers{
-			Title:        paths.AppTitle,
-			Tooltip:      paths.AppTitle + " — " + srv.EditorURL(),
-			Autostart:    platform.Autostart(),
-			OnOpenEditor: openEditor,
-			OnOpenData:   func() { _ = platform.OpenTarget(p.DataDir) },
+			Title:           paths.AppTitle,
+			Tooltip:         paths.AppTitle + " — " + srv.AppURL(),
+			OnOpenDashboard: openDashboard,
+			Autostart:       platform.Autostart(),
+			OnOpenEditor:    openEditor,
+			OnOpenData:      func() { _ = platform.OpenTarget(p.DataDir) },
 			OnToggleAutostart: func() {
 				if cur := platform.Autostart(); cur != nil {
 					if err := platform.SetAutostart(!*cur); err != nil {
@@ -423,7 +426,7 @@ func run() int {
 		})
 		tr.Run(func() {
 			if first {
-				openEditor()
+				openDashboard()
 			}
 		}) // блокирует до tr.Stop()
 	}
@@ -465,8 +468,9 @@ func browseHost(host string) string {
 	return host
 }
 
-func editorURL(cfg config.Config) string {
-	return "http://" + net.JoinHostPort(browseHost(cfg.Host), strconv.Itoa(cfg.Port)) + "/editor"
+// appURL — адрес Dashboard, главной страницы приложения (редактор — /editor).
+func appURL(cfg config.Config) string {
+	return "http://" + net.JoinHostPort(browseHost(cfg.Host), strconv.Itoa(cfg.Port)) + "/"
 }
 
 // ours — на адресе уже отвечает наше приложение (GET /api/app возвращает configFile).
