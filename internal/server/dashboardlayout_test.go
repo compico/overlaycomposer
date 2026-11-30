@@ -7,6 +7,7 @@ import (
 
 	"github.com/gofiber/fiber/v3"
 
+	"github.com/compico/overlaycomposer/internal/dashboard"
 	"github.com/compico/overlaycomposer/internal/store"
 )
 
@@ -82,5 +83,35 @@ func TestDashboardLayoutAPI(t *testing.T) {
 	}
 	if l, saved := dashGet(t, s); saved || l.Rev != 2 {
 		t.Fatalf("после сброса ревизия растёт: %+v saved=%v", l, saved)
+	}
+}
+
+func TestDashboardBundleStore(t *testing.T) {
+	s := dashEnv(t)
+	st := s.dashboardBundleStore()
+	if _, saved := st.Layout(); saved {
+		t.Fatal("своей раскладки ещё нет")
+	}
+	l := dashboard.Layout{Panels: []dashboard.Panel{{ID: "chat", Plugin: "twitch-tools", Widget: "chat-mod", W: 6, H: 6}}}
+	if err := st.Save(l); err != nil {
+		t.Fatal(err)
+	}
+	got, saved := dashGet(t, s)
+	if !saved || got.Rev != 1 || len(got.Panels) != 1 || got.Panels[0].ID != "chat" {
+		t.Fatalf("после импорта: %+v saved=%v", got, saved)
+	}
+	// ревизия растёт: страница, открытая до импорта (rev 0), при сохранении получит конфликт и перечитает раскладку
+	code, _, _ := deckReq(t, s, "PUT", "/api/dashboard/layout", `{"rev":0,"panels":[]}`, true)
+	if code != 409 {
+		t.Fatalf("устаревшая ревизия после импорта: %d", code)
+	}
+	if err := st.Save(l); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ = dashGet(t, s); got.Rev != 2 {
+		t.Fatalf("rev: %d", got.Rev)
+	}
+	if s.dashboardWidgetKnown("twitch-tools", "chat-mod") {
+		t.Fatal("без плагинов виджетов нет")
 	}
 }
