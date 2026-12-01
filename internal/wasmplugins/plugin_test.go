@@ -508,7 +508,9 @@ func TestChatSendNeedsPermissionAndIsLimited(t *testing.T) {
 	if m["error"] == nil || len(sent) != 0 {
 		t.Fatalf("неизвестное as отклоняется: %v", m)
 	}
-	ps := newTestPlugin(t, &fakeModule{meta: meta, handler: mod.handler}, svc, PermChatAsStreamer)
+	metaAs := meta // право учитывается, только если плагин его запросил в мете
+	metaAs.Permissions = []string{PermChatAsStreamer}
+	ps := newTestPlugin(t, &fakeModule{meta: metaAs, handler: mod.handler}, svc, PermChatAsStreamer)
 	if out := ps.hostCall(context.Background(), "chat.send", []byte(`{"text":"я","as":"streamer"}`)); string(out) != "{}" {
 		t.Fatalf("out=%s", out)
 	}
