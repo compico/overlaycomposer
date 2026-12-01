@@ -70,8 +70,8 @@ type Services struct {
 	Moderate func(ctx context.Context, a ModerateAction) error
 	// Channel — название и категория канала стримера, поиск категорий (twitch.channel); nil — недоступно. Вызывается синхронно.
 	Channel ChannelAPI
-	// Say пишет в чат канала стримера от имени бота (chat.send); nil — недоступно. Вызывается в отдельной горутине.
-	Say func(ctx context.Context, text, replyTo string) error
+	// Say пишет в чат канала стримера от имени бота, а при asStreamer — от имени стримера (chat.send); nil — недоступно. Вызывается в отдельной горутине.
+	Say func(ctx context.Context, text, replyTo string, asStreamer bool) error
 }
 
 // Category — категория (игра) Twitch.
@@ -539,7 +539,6 @@ func (p *Plugin) hostCall(ctx context.Context, op string, arg []byte) []byte {
 		"storage.get": PermStorage, "storage.set": PermStorage, "storage.delete": PermStorage,
 		"timer.set": PermTimer, "timer.clear": PermTimer,
 		"events.publish":           PermPublish,
-		"chat.send":                PermChat,
 		"channel.get":              PermChannel,
 		"channel.update":           PermChannel,
 		"channel.categories":       PermChannel,
@@ -714,9 +713,22 @@ func (p *Plugin) opChatSend(arg []byte) []byte {
 	var a struct {
 		Text    string `json:"text"`
 		ReplyTo string `json:"replyTo"` // id сообщения (ChatCommand.MessageID): ответ реплаем
+		As      string `json:"as"`      // "" — от бота; "streamer" — от имени стримера (отдельное право)
 	}
 	if err := json.Unmarshal(arg, &a); err != nil {
 		return errOut("bad arguments: %v", err)
+	}
+	perm := PermChat
+	switch a.As {
+	case "":
+	case "streamer":
+		perm = PermChatAsStreamer
+	default:
+		return errOut(`as: "streamer" or empty`)
+	}
+	if !p.granted(perm) {
+		p.log.Warn("operation denied: permission not granted", "op", "chat.send", "permission", perm)
+		return errOut("permission denied: %s", perm)
 	}
 	if a.ReplyTo != "" && !replyIDRe.MatchString(a.ReplyTo) {
 		return errOut("replyTo: message id expected")
@@ -729,11 +741,11 @@ func (p *Plugin) opChatSend(arg []byte) []byte {
 		p.log.Warn("chat.send: rate limit exceeded, message dropped")
 		return errOut("rate limit exceeded")
 	}
-	say, ctx := p.svc.Say, p.ctx
+	say, ctx, asStreamer := p.svc.Say, p.ctx, a.As == "streamer"
 	go func() {
 		ctx, cancel := context.WithTimeout(ctx, chatTimeout)
 		defer cancel()
-		if err := say(ctx, text, a.ReplyTo); err != nil {
+		if err := say(ctx, text, a.ReplyTo, asStreamer); err != nil {
 			p.log.Warn("chat.send: message was not sent", "err", err)
 		}
 	}()

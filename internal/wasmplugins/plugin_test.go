@@ -470,7 +470,13 @@ func TestChatSendNeedsPermissionAndIsLimited(t *testing.T) {
 	meta.Permissions = []string{PermChat}
 	mod := &fakeModule{meta: meta, handler: func(*fakeInst, string, []byte) ([]byte, error) { return nil, nil }}
 	sent := make(chan string, 10)
-	svc := Services{Say: func(_ context.Context, text, replyTo string) error { sent <- text + "|" + replyTo; return nil }}
+	svc := Services{Say: func(_ context.Context, text, replyTo string, asStreamer bool) error {
+		if asStreamer {
+			text += "@streamer"
+		}
+		sent <- text + "|" + replyTo
+		return nil
+	}}
 
 	denied := newTestPlugin(t, mod, svc)
 	var m map[string]any
@@ -480,16 +486,44 @@ func TestChatSendNeedsPermissionAndIsLimited(t *testing.T) {
 	}
 
 	p := newTestPlugin(t, &fakeModule{meta: meta, handler: mod.handler}, svc, PermChat)
-	if out := p.hostCall(context.Background(), "chat.send", []byte(`{"text":"  привет  ","channel":"evil","as":"streamer"}`)); string(out) != "{}" {
+	if out := p.hostCall(context.Background(), "chat.send", []byte(`{"text":"  привет  ","channel":"evil"}`)); string(out) != "{}" {
 		t.Fatalf("out=%s", out)
 	}
 	select {
 	case got := <-sent:
-		if got != "привет|" { // канал и аккаунт плагин выбрать не может: хост их не читает
+		if got != "привет|" { // канал плагин выбрать не может: хост его не читает; без as — бот
 			t.Fatalf("got %q", got)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("сообщение не отправлено")
+	}
+	// от имени стримера нужно своё право: chat.send его не заменяет, а чужое значение as отклоняется
+	m = nil
+	_ = json.Unmarshal(p.hostCall(context.Background(), "chat.send", []byte(`{"text":"я","as":"streamer"}`)), &m)
+	if m["error"] == nil || len(sent) != 0 {
+		t.Fatalf("без chat.sendAsStreamer писать от стримера нельзя: %v", m)
+	}
+	m = nil
+	_ = json.Unmarshal(p.hostCall(context.Background(), "chat.send", []byte(`{"text":"я","as":"bot"}`)), &m)
+	if m["error"] == nil || len(sent) != 0 {
+		t.Fatalf("неизвестное as отклоняется: %v", m)
+	}
+	ps := newTestPlugin(t, &fakeModule{meta: meta, handler: mod.handler}, svc, PermChatAsStreamer)
+	if out := ps.hostCall(context.Background(), "chat.send", []byte(`{"text":"я","as":"streamer"}`)); string(out) != "{}" {
+		t.Fatalf("out=%s", out)
+	}
+	select {
+	case got := <-sent:
+		if got != "я@streamer|" {
+			t.Fatalf("got %q", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("сообщение от стримера не отправлено")
+	}
+	m = nil
+	_ = json.Unmarshal(ps.hostCall(context.Background(), "chat.send", []byte(`{"text":"бот"}`)), &m)
+	if m["error"] == nil {
+		t.Fatalf("право chat.sendAsStreamer не даёт писать от бота: %v", m)
 	}
 	// ответ реплаем: id сообщения передаётся хосту, мусор вместо id отклоняется
 	if out := p.hostCall(context.Background(), "chat.send", []byte(`{"text":"ответ","replyTo":"abc-123"}`)); string(out) != "{}" {

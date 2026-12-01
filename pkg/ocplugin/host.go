@@ -142,6 +142,12 @@ func SayReply(messageID, text string) error {
 	return err
 }
 
+// SayAsStreamer пишет в чат канала от имени стримера (аккаунт и канал выбирает хост). Нужно право PermChatAsStreamer; текст и частота — как у Say.
+func SayAsStreamer(text string) error {
+	_, err := call("chat.send", map[string]any{"text": text, "as": "streamer"})
+	return err
+}
+
 // ---- модерация чата (PermChatModerate) ----
 
 // DeleteMessage удаляет сообщение зрителя из чата канала. messageID — ChatMessage.ID. Выполняется от имени стримера и синхронно:

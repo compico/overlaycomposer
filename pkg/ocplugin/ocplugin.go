@@ -46,6 +46,8 @@ const (
 	// PermChatModerate — удалять сообщения, давать timeout и бан в чате канала от имени стримера (DeleteMessage, Timeout, Ban).
 	// Нужны права Twitch moderator:manage:chat_messages и moderator:manage:banned_users: после обновления OC стример переподключает Twitch.
 	PermChatModerate = "chat.moderate"
+	// PermChatAsStreamer — писать в чат канала от имени стримера (SayAsStreamer). Это не бот: сообщение выглядит как написанное самим стримером.
+	PermChatAsStreamer = "chat.sendAsStreamer"
 )
 
 const (
@@ -361,7 +363,7 @@ func (p *Plugin) apiVersionNeeded() int {
 	v := apiVersion
 	needsChat := p.onChat != nil
 	for _, perm := range p.meta.Permissions {
-		needsChat = needsChat || perm == PermChatRead || perm == PermChatModerate || perm == PermChannel
+		needsChat = needsChat || perm == PermChatRead || perm == PermChatModerate || perm == PermChannel || perm == PermChatAsStreamer
 	}
 	if needsChat && v < apiChatRead {
 		v = apiChatRead

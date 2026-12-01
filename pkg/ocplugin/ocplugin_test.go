@@ -462,6 +462,17 @@ func TestSayReply(t *testing.T) {
 	}
 }
 
+func TestSayAsStreamer(t *testing.T) {
+	f := useFakeHost(t)
+	if err := SayAsStreamer("привет"); err != nil {
+		t.Fatal(err)
+	}
+	c := f.last("chat.send")
+	if c.Arg["text"] != "привет" || c.Arg["as"] != "streamer" {
+		t.Fatalf("chat.send: %+v", c)
+	}
+}
+
 func TestAPIVersionNeeded(t *testing.T) {
 	apiOf := func(p *Plugin) int {
 		var m struct{ APIVersion int }
@@ -490,6 +501,11 @@ func TestAPIVersionNeeded(t *testing.T) {
 	ch := New(Meta{ID: "ch", Name: "C", Version: "0.1.0", Permissions: []string{PermChannel}})
 	if v := apiOf(ch); v != 2 {
 		t.Fatalf("настройка канала — API 2, получили %d", v)
+	}
+	current = nil
+	as := New(Meta{ID: "as", Name: "A", Version: "0.1.0", Permissions: []string{PermChatAsStreamer}})
+	if v := apiOf(as); v != 2 {
+		t.Fatalf("запись от стримера — API 2, получили %d", v)
 	}
 	current = nil
 }

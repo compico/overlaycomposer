@@ -543,8 +543,12 @@ func openWasmPlugins(p paths.Paths, kvSvc *kv.Service, tw *twitch.Manager, chatS
 				}
 				return fmt.Errorf("unknown moderation action %q", a.Op)
 			},
-			Say: func(ctx context.Context, text, replyTo string) error {
-				return chatSvc.Say(ctx, chat.SayRequest{Text: text, As: twitch.RoleBot, ReplyTo: replyTo})
+			Say: func(ctx context.Context, text, replyTo string, asStreamer bool) error {
+				as := twitch.RoleBot
+				if asStreamer {
+					as = twitch.RoleStreamer
+				}
+				return chatSvc.Say(ctx, chat.SayRequest{Text: text, As: as, ReplyTo: replyTo})
 			}},
 		Reserved: func(id string) bool { _, ok := reg.Get(id); return ok },
 	}), dirs
