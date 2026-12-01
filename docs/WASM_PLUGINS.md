@@ -70,7 +70,7 @@
 * `version` — semver. `apiVersion` — версия API плагинов, **которая нужна плагину** (Go SDK выставляет её сам). OC принимает плагины
   с `apiVersion` от `1` до своей версии API включительно (она написана в окне настроек рядом с версией приложения: «Plugin API: N»);
   более новый плагин не загружается, а магазин не даёт его поставить и просит обновить приложение. Версия растёт, когда в API
-  появляется новое право, событие или поле меты: `1` — всё до `v2026.11.23.6`, `2` — права `chat.read`, `chat.moderate`, `twitch.channel`, событие `chat.message`, поле `surfaces` виджета.
+  появляется новое право, событие или поле меты: `1` — всё до `v2026.11.23.6`, `2` — права `chat.read`, `chat.moderate`, `twitch.channel`, `chat.sendAsStreamer`, событие `chat.message`, поле `surfaces` виджета.
   Право или событие из версии `N` плагин обязан сопровождать `apiVersion` не ниже `N`: так приложение старее отвечает «нужен API N»,
   а не «unknown permission». Приложения до `v2026.11.23.6` включительно сравнивают версию строго с `1` и пишут для плагина с API 2
   «apiVersion 2 is not supported (host speaks 1)».
@@ -166,7 +166,7 @@ OC читает чат канала по умолчанию (из настрое
 | `http.fetch` | `{"id","method","url","body"}` — асинхронно, ответ придёт `http.response` | `{}` | `net.http`; для адреса из `netLocal` — `net.local` |
 | `twitch.redemption.update` | `{"rewardId","id","status":"FULFILLED"\|"CANCELED"}` | `{}` | `twitch.redemption` |
 | `events.publish` | `{"topic","data","retain"}` | `{}` | `events.publish` |
-| `chat.send` | `{"text","replyTo"?}` | `{}` | `chat.send` |
+| `chat.send` | `{"text","replyTo"?,"as"?}` — `as`: `"streamer"` пишет от имени стримера | `{}` | `chat.send`; для `"as":"streamer"` — `chat.sendAsStreamer` |
 | `channel.get` | — | `{"title","gameId","gameName","boxArt"}` — `boxArt`: https-картинка категории, может быть пустой | `twitch.channel` |
 | `channel.update` | `{"title"?,"gameId"?}` — название 1…140 символов, `gameId` — число, `"0"` снимает категорию | `{}` | `twitch.channel` |
 | `channel.categories` | `{"query","first"?}` — запрос от 2 символов, `first` 1…100 (по умолчанию 20) | `{"categories":[{"id","name","boxArt"}]}` | `twitch.channel` |
@@ -180,6 +180,7 @@ OC читает чат канала по умолчанию (из настрое
 `chat.send` (`ocplugin.Say`): сообщение в чат канала стримера **от бота**. Канал и аккаунт выбирает хост (плагин их указать не может);
 текст до 300 символов; частота: всплеск 3 сообщения, затем одно в 3 секунды, лишнее отклоняется. Отправка идёт в фоне: `{}` значит «принято»,
 а нет аккаунта бота или связи с чатом — запись в логе OC. Необязательный `replyTo` — id сообщения (`ChatCommand.messageId`): Twitch покажет ответ реплаем (SDK: `ocplugin.SayReply`). Без разрешения `chat.send` операция отклоняется.
+С `"as":"streamer"` (SDK: `ocplugin.SayAsStreamer`) сообщение уходит **от имени стримера**; нужно отдельное право `chat.sendAsStreamer` (`chat.send` для этого не нужно и не хватает), остальные правила те же. Другое значение `as` — ошибка.
 
 `chat.delete`, `chat.timeout`, `chat.ban` (`ocplugin.DeleteMessage`, `Timeout`, `Ban`): модерация чата канала **от имени стримера** (он модератор своего
 канала). Канал и аккаунт выбирает хост. `messageId` и `userId` берутся из `ChatMessage.ID` / `ChatMessage.UserID` (формат проверяет хост: буквы, цифры, `-`, `_`,
