@@ -540,6 +540,8 @@ func openWasmPlugins(p paths.Paths, kvSvc *kv.Service, tw *twitch.Manager, chatS
 					return tw.Ban(ctx, a.UserID, a.Seconds, a.Reason)
 				case "ban":
 					return tw.Ban(ctx, a.UserID, 0, a.Reason)
+				case "automod.allow", "automod.deny":
+					return tw.ResolveHeld(ctx, a.MessageID, a.UserID, a.Op == "automod.allow")
 				}
 				return fmt.Errorf("unknown moderation action %q", a.Op)
 			},

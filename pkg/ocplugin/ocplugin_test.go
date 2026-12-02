@@ -462,6 +462,41 @@ func TestSayReply(t *testing.T) {
 	}
 }
 
+func TestOnAutoMod(t *testing.T) {
+	useFakeHost(t)
+	p := New(Meta{ID: "am", Name: "A", Version: "0.1.0", Permissions: []string{PermChatAutoMod}})
+	var got []AutoModEvent
+	p.OnAutoMod(func(e AutoModEvent) { got = append(got, e) })
+	if m := string(p.metaJSON()); !strings.Contains(m, `"chat.automod"`) || !strings.Contains(m, `"apiVersion":2`) {
+		t.Fatalf("подписка и API 2: %s", m)
+	}
+	p.dispatch("on_event", []byte(`{"type":"chat.automod","data":{"event":"hold","messageId":"m1","userId":"7","login":"v","name":"V","text":"damn it","reason":"automod","category":"profanity","level":2,"boundaries":[{"start":0,"end":4}],"heldAt":"2026-12-02T10:00:00Z"}}`))
+	p.dispatch("on_event", []byte(`{"type":"chat.automod","data":{"event":"update","messageId":"m1","userId":"7","status":"approved"}}`))
+	if len(got) != 2 || got[0].Event != "hold" || got[0].Text != "damn it" || got[0].Level != 2 || len(got[0].Boundaries) != 1 || got[0].Boundaries[0].End != 4 || got[1].Status != "approved" {
+		t.Fatalf("%+v", got)
+	}
+	current = nil
+	if strings.Contains(string(New(Meta{ID: "x", Name: "X", Version: "1.0.0"}).metaJSON()), "chat.automod") {
+		t.Fatal("без OnAutoMod подписки быть не должно")
+	}
+}
+
+func TestResolveHeld(t *testing.T) {
+	f := useFakeHost(t)
+	if err := AllowHeld("m1", "7"); err != nil {
+		t.Fatal(err)
+	}
+	if c := f.last("chat.automod"); c.Arg["messageId"] != "m1" || c.Arg["userId"] != "7" || c.Arg["action"] != "allow" {
+		t.Fatalf("allow: %+v", c)
+	}
+	if err := DenyHeld("m2", "8"); err != nil {
+		t.Fatal(err)
+	}
+	if c := f.last("chat.automod"); c.Arg["messageId"] != "m2" || c.Arg["action"] != "deny" {
+		t.Fatalf("deny: %+v", c)
+	}
+}
+
 func TestSayAsStreamer(t *testing.T) {
 	f := useFakeHost(t)
 	if err := SayAsStreamer("привет"); err != nil {
@@ -501,6 +536,11 @@ func TestAPIVersionNeeded(t *testing.T) {
 	ch := New(Meta{ID: "ch", Name: "C", Version: "0.1.0", Permissions: []string{PermChannel}})
 	if v := apiOf(ch); v != 2 {
 		t.Fatalf("настройка канала — API 2, получили %d", v)
+	}
+	current = nil
+	am := New(Meta{ID: "am", Name: "A", Version: "0.1.0", Permissions: []string{PermChatAutoMod}})
+	if v := apiOf(am); v != 2 {
+		t.Fatalf("сообщения AutoMod — API 2, получили %d", v)
 	}
 	current = nil
 	as := New(Meta{ID: "as", Name: "A", Version: "0.1.0", Permissions: []string{PermChatAsStreamer}})

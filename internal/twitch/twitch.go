@@ -29,9 +29,9 @@ const (
 )
 
 // Scopes — права по ролям. Чат читается и пишется через IRC (chat:read / chat:edit); стримеру — ещё награды за баллы канала
-// (заявки на треки): читать погашения через EventSub и управлять наградами; и модерация чата (удалить сообщение, timeout, бан).
+// (заявки на треки): читать погашения через EventSub и управлять наградами; и модерация чата (удалить сообщение, timeout, бан, решения по сообщениям AutoMod).
 var Scopes = map[string][]string{
-	RoleStreamer: {"chat:read", "chat:edit", ScopeReadRedemptions, ScopeManageRedemptions, ScopeManageChatMessages, ScopeManageBans, ScopeManageBroadcast},
+	RoleStreamer: {"chat:read", "chat:edit", ScopeReadRedemptions, ScopeManageRedemptions, ScopeManageChatMessages, ScopeManageBans, ScopeManageBroadcast, ScopeManageAutomod},
 	RoleBot:      {"chat:read", "chat:edit"},
 }
 

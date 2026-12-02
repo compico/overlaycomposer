@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"runtime/debug"
 	"strings"
+	"time"
 )
 
 // Разрешения (плагин запрашивает, пользователь выдаёт).
@@ -48,6 +49,9 @@ const (
 	PermChatModerate = "chat.moderate"
 	// PermChatAsStreamer — писать в чат канала от имени стримера (SayAsStreamer). Это не бот: сообщение выглядит как написанное самим стримером.
 	PermChatAsStreamer = "chat.sendAsStreamer"
+	// PermChatAutoMod — видеть сообщения, которые AutoMod Twitch задержал до решения модератора (OnAutoMod), и одобрять или
+	// отклонять их (AllowHeld, DenyHeld) от имени стримера. Эти сообщения в обычный чат (OnChatMessage) не попадают.
+	PermChatAutoMod = "chat.automod"
 )
 
 const (
@@ -56,6 +60,7 @@ const (
 	eventRedemption   = "twitch.redemption"
 	eventChatCommand  = "chat.command"
 	eventChatMessage  = "chat.message"
+	eventAutoMod      = "chat.automod"
 	eventTimer        = "timer"
 	eventHTTPResponse = "http.response"
 )
@@ -258,6 +263,30 @@ type ChatEvent struct {
 	Error     string       `json:"error,omitempty"`
 }
 
+// AutoModSpan — слово, которое поймал AutoMod (или список блокируемых слов): позиции в тексте, в символах; End не включается.
+type AutoModSpan struct {
+	Start int `json:"start"`
+	End   int `json:"end"`
+}
+
+// AutoModEvent — событие AutoMod для плагина с PermChatAutoMod. Event — hold (сообщение задержано и ждёт решения: покажите его
+// и предложите одобрить или отклонить) или update (решение принято или время вышло: Status — approved, denied или expired; уберите
+// сообщение из списка ожидающих). Текст и ники — данные зрителей: им нельзя доверять.
+type AutoModEvent struct {
+	Event      string        `json:"event"`
+	MessageID  string        `json:"messageId"`
+	UserID     string        `json:"userId"`
+	Login      string        `json:"login"`
+	Name       string        `json:"name"`
+	Text       string        `json:"text"`
+	Reason     string        `json:"reason"`   // automod | blocked_term
+	Category   string        `json:"category"` // для automod; для blocked_term пусто
+	Level      int           `json:"level"`    // 1..4 для automod, иначе 0
+	Boundaries []AutoModSpan `json:"boundaries"`
+	HeldAt     time.Time     `json:"heldAt"`
+	Status     string        `json:"status,omitempty"`
+}
+
 // ChatCommand — команда зрителя в чате («!np арг1 арг2»). Приходит только для команд из Meta.Commands.
 type ChatCommand struct {
 	Command       string   `json:"command"` // «np» для «!np»: без «!», в нижнем регистре
@@ -284,16 +313,17 @@ type HTTPResponse struct {
 
 // Plugin — регистрация маршрутов и обработчиков. В одном .wasm один плагин.
 type Plugin struct {
-	meta     Meta
-	routes   []route
-	handlers map[string]Handler
-	onInit   func() error
-	onRedeem func(Redemption)
-	onCmd    func(ChatCommand)
-	onChat   func(ChatEvent)
-	timers   map[string]func()
-	fetches  map[string]func(HTTPResponse)
-	config   json.RawMessage
+	meta      Meta
+	routes    []route
+	handlers  map[string]Handler
+	onInit    func() error
+	onRedeem  func(Redemption)
+	onCmd     func(ChatCommand)
+	onChat    func(ChatEvent)
+	onAutoMod func(AutoModEvent)
+	timers    map[string]func()
+	fetches   map[string]func(HTTPResponse)
+	config    json.RawMessage
 }
 
 var current *Plugin
@@ -342,6 +372,11 @@ func (p *Plugin) OnChatCommand(f func(ChatCommand)) { p.onCmd = f }
 // Нужны разрешение PermChatRead и его выдача пользователем. Сообщения самого бота тоже приходят (ChatMessage.FromBot).
 func (p *Plugin) OnChatMessage(f func(ChatEvent)) { p.onChat = f }
 
+// OnAutoMod принимает сообщения, которые AutoMod задержал (Event "hold"), и решения по ним (Event "update").
+// Нужны разрешение PermChatAutoMod и его выдача пользователем, а Twitch-аккаунту стримера — право moderator:manage:automod
+// (приложение попросит переподключить аккаунт само). В OnChatMessage такие сообщения не приходят.
+func (p *Plugin) OnAutoMod(f func(AutoModEvent)) { p.onAutoMod = f }
+
 // OnTimer вызывается, когда сработал таймер с этим id (см. SetTimer). Нужно разрешение PermTimer.
 func (p *Plugin) OnTimer(id string, f func()) { p.timers[id] = f }
 
@@ -361,9 +396,9 @@ type metaOut struct {
 // apiVersionNeeded — какая версия API плагинов нужна этому плагину: хост старее отклонит его с просьбой обновить приложение.
 func (p *Plugin) apiVersionNeeded() int {
 	v := apiVersion
-	needsChat := p.onChat != nil
+	needsChat := p.onChat != nil || p.onAutoMod != nil
 	for _, perm := range p.meta.Permissions {
-		needsChat = needsChat || perm == PermChatRead || perm == PermChatModerate || perm == PermChannel || perm == PermChatAsStreamer
+		needsChat = needsChat || perm == PermChatRead || perm == PermChatModerate || perm == PermChannel || perm == PermChatAsStreamer || perm == PermChatAutoMod
 	}
 	if needsChat && v < apiChatRead {
 		v = apiChatRead
@@ -381,6 +416,9 @@ func (p *Plugin) metaJSON() []byte {
 	}
 	if p.onChat != nil {
 		out.Subscriptions = append(out.Subscriptions, eventChatMessage)
+	}
+	if p.onAutoMod != nil {
+		out.Subscriptions = append(out.Subscriptions, eventAutoMod)
 	}
 	b, _ := json.Marshal(out)
 	return b
@@ -460,6 +498,11 @@ func (p *Plugin) onEvent(arg []byte) {
 		var c ChatEvent
 		if p.onChat != nil && json.Unmarshal(ev.Data, &c) == nil {
 			run(func() { p.onChat(c) })
+		}
+	case eventAutoMod:
+		var a AutoModEvent
+		if p.onAutoMod != nil && json.Unmarshal(ev.Data, &a) == nil {
+			run(func() { p.onAutoMod(a) })
 		}
 	case eventTimer:
 		var t struct {

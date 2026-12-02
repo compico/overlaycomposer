@@ -316,6 +316,25 @@ func TestMetaValidateChatMessages(t *testing.T) {
 	}
 }
 
+func TestMetaValidateAutoMod(t *testing.T) {
+	m := baseMeta("mod")
+	m.Subscriptions = []string{EventAutoMod}
+	if m.Validate() == nil {
+		t.Fatal("подписка chat.automod без разрешения chat.automod должна отклоняться")
+	}
+	m.Permissions = []string{PermChatAutoMod}
+	if err := m.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	m.APIVersion = 1
+	if m.Validate() == nil {
+		t.Fatal("chat.automod появился в API 2")
+	}
+	if !KnownPermission(PermChatAutoMod) {
+		t.Fatal("chat.automod должно быть известным правом")
+	}
+}
+
 func TestMetaActions(t *testing.T) {
 	m := baseMeta("music")
 	m.Routes = []Route{{"POST", "/control", "ctl"}}

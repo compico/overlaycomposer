@@ -751,6 +751,88 @@ func TestChannelLimits(t *testing.T) {
 	}
 }
 
+func TestChatAutoMod(t *testing.T) {
+	meta := baseMeta("mod")
+	meta.Permissions = []string{PermChatAutoMod}
+	mod := &fakeModule{meta: meta, handler: func(*fakeInst, string, []byte) ([]byte, error) { return nil, nil }}
+	var got []ModerateAction
+	svc := Services{Moderate: func(_ context.Context, a ModerateAction) error { got = append(got, a); return nil }}
+	call := func(p *Plugin, arg string) map[string]any {
+		var m map[string]any
+		_ = json.Unmarshal(p.hostCall(context.Background(), "chat.automod", []byte(arg)), &m)
+		return m
+	}
+
+	// без выданного права ничего не выполняется; право chat.moderate его не заменяет
+	denied := newTestPlugin(t, mod, svc, PermChatModerate)
+	if m := call(denied, `{"messageId":"m1","userId":"7","action":"allow"}`); m["error"] == nil || len(got) != 0 {
+		t.Fatalf("без права chat.automod решение не проходит: %v", m)
+	}
+
+	p := newTestPlugin(t, &fakeModule{meta: meta, handler: mod.handler}, svc, PermChatAutoMod)
+	if m := call(p, `{"messageId":"abc-123","userId":"42","action":"allow","channel":"evil"}`); m["error"] != nil {
+		t.Fatalf("allow: %v", m)
+	}
+	if m := call(p, `{"messageId":"abc-124","userId":"42","action":"deny"}`); m["error"] != nil {
+		t.Fatalf("deny: %v", m)
+	}
+	want := []ModerateAction{{Op: "automod.allow", MessageID: "abc-123", UserID: "42"}, {Op: "automod.deny", MessageID: "abc-124", UserID: "42"}}
+	if len(got) != 2 || got[0] != want[0] || got[1] != want[1] {
+		t.Fatalf("got %+v", got)
+	}
+
+	// неверные аргументы до хоста не доходят
+	got = nil
+	for _, a := range []string{`{}`, `nope`, `{"messageId":"m1","userId":"7"}`, `{"messageId":"m1","userId":"7","action":"maybe"}`,
+		`{"messageId":"a b","userId":"7","action":"allow"}`, `{"messageId":"m1","userId":"../7","action":"allow"}`, `{"userId":"7","action":"allow"}`} {
+		if m := call(p, a); m["error"] == nil {
+			t.Fatalf("%.40s должно отклоняться", a)
+		}
+	}
+	if len(got) != 0 {
+		t.Fatalf("до хоста дошло лишнее: %+v", got)
+	}
+
+	// без сервиса (нет Twitch) — ошибка, а не паника
+	nosvc := newTestPlugin(t, &fakeModule{meta: meta, handler: mod.handler}, Services{}, PermChatAutoMod)
+	if m := call(nosvc, `{"messageId":"m1","userId":"7","action":"allow"}`); m["error"] == nil {
+		t.Fatal("без сервиса решение недоступно")
+	}
+}
+
+func TestDeliverAutoMod(t *testing.T) {
+	meta := baseMeta("mod")
+	meta.Permissions = []string{PermChatAutoMod}
+	meta.Subscriptions = []string{EventAutoMod}
+	var mu sync.Mutex
+	var got []string
+	mod := &fakeModule{meta: meta, handler: func(_ *fakeInst, _ string, arg []byte) ([]byte, error) {
+		mu.Lock()
+		got = append(got, string(arg))
+		mu.Unlock()
+		return nil, nil
+	}}
+	p := newTestPlugin(t, mod, Services{})
+	ev := map[string]any{"event": "hold", "messageId": "m1", "userId": "7", "text": "damn it"}
+	if p.Deliver(EventAutoMod, ev) {
+		t.Fatal("без разрешения chat.automod событие не доставляется")
+	}
+	p.setGrants([]string{PermChatAutoMod})
+	if !p.Deliver(EventAutoMod, ev) {
+		t.Fatal("подписка и разрешение есть: событие должно быть доставлено")
+	}
+	waitFor(t, "automod event", func() bool { mu.Lock(); defer mu.Unlock(); return len(got) == 1 })
+	mu.Lock()
+	defer mu.Unlock()
+	if !strings.Contains(got[0], `"type":"chat.automod"`) || !strings.Contains(got[0], `"text":"damn it"`) {
+		t.Fatalf("событие: %s", got[0])
+	}
+	// задержанные сообщения не приходят как обычный чат: общий чат им не канал
+	if p.DeliverChat(ev) {
+		t.Fatal("DeliverChat не должен принимать сообщения AutoMod: подписки chat.message нет")
+	}
+}
+
 func TestChatModerateIsLimited(t *testing.T) {
 	meta := baseMeta("mod")
 	meta.Permissions = []string{PermChatModerate}

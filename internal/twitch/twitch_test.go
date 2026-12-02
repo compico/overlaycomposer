@@ -55,7 +55,7 @@ func newFake(t *testing.T) *fake {
 				w.Write([]byte(`{"status":400,"message":"Invalid authorization code"}`))
 				return
 			}
-			w.Write([]byte(`{"access_token":"acc1","refresh_token":"ref1","expires_in":14000,"scope":["chat:read","chat:edit","channel:read:redemptions","channel:manage:redemptions","moderator:manage:chat_messages","moderator:manage:banned_users","channel:manage:broadcast"],"token_type":"bearer"}`))
+			w.Write([]byte(`{"access_token":"acc1","refresh_token":"ref1","expires_in":14000,"scope":["chat:read","chat:edit","channel:read:redemptions","channel:manage:redemptions","moderator:manage:chat_messages","moderator:manage:banned_users","channel:manage:broadcast","moderator:manage:automod"],"token_type":"bearer"}`))
 		case "refresh_token":
 			f.refreshes.Add(1)
 			if f.failRef.Load() || r.Form.Get("refresh_token") == "" {
@@ -73,7 +73,7 @@ func newFake(t *testing.T) *fake {
 			w.WriteHeader(401)
 			return
 		}
-		w.Write([]byte(`{"client_id":"cid","login":"somestreamer","scopes":["chat:read","chat:edit","channel:read:redemptions","channel:manage:redemptions","moderator:manage:chat_messages","moderator:manage:banned_users","channel:manage:broadcast"],"user_id":"42","expires_in":14000}`))
+		w.Write([]byte(`{"client_id":"cid","login":"somestreamer","scopes":["chat:read","chat:edit","channel:read:redemptions","channel:manage:redemptions","moderator:manage:chat_messages","moderator:manage:banned_users","channel:manage:broadcast","moderator:manage:automod"],"user_id":"42","expires_in":14000}`))
 	})
 	mux.HandleFunc("/oauth2/revoke", func(w http.ResponseWriter, r *http.Request) { f.revoked.Add(1) })
 	f.srv = httptest.NewServer(mux)
@@ -130,7 +130,7 @@ func TestAuthURL(t *testing.T) {
 func TestCallbackFlow(t *testing.T) {
 	m, st, _ := setup(t)
 	acc := connect(t, m, RoleStreamer)
-	if acc.Login != "somestreamer" || acc.UserID != "42" || acc.Role != RoleStreamer || len(acc.Scopes) != 7 {
+	if acc.Login != "somestreamer" || acc.UserID != "42" || acc.Role != RoleStreamer || len(acc.Scopes) != 8 {
 		t.Fatalf("account: %+v", acc)
 	}
 	if st.accs[RoleStreamer].AccessToken != "acc1" || st.accs[RoleStreamer].RefreshToken != "ref1" {
@@ -266,7 +266,7 @@ func TestAccountsNeedsReconnect(t *testing.T) {
 }
 
 func TestReconnectItems(t *testing.T) {
-	ok := Account{Role: RoleStreamer, Login: "me", Scopes: []string{"chat:read", "chat:edit", ScopeReadRedemptions, ScopeManageRedemptions, ScopeManageChatMessages, ScopeManageBans, ScopeManageBroadcast}}
+	ok := Account{Role: RoleStreamer, Login: "me", Scopes: []string{"chat:read", "chat:edit", ScopeReadRedemptions, ScopeManageRedemptions, ScopeManageChatMessages, ScopeManageBans, ScopeManageBroadcast, ScopeManageAutomod}}
 	expired := Account{Role: RoleBot, Login: "bot1", Scopes: []string{"chat:read", "chat:edit"}, LastError: "reconnect required: Invalid refresh token"}
 	if got := ReconnectItems([]Account{ok}); len(got) != 0 {
 		t.Fatalf("healthy account must not notify: %+v", got)

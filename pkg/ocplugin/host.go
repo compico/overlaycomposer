@@ -148,6 +148,20 @@ func SayAsStreamer(text string) error {
 	return err
 }
 
+// ---- сообщения, задержанные AutoMod (PermChatAutoMod) ----
+
+// AllowHeld одобряет сообщение, которое задержал AutoMod: оно появится в чате. messageID и userID — из AutoModEvent.
+// Вызов синхронный (до ответа Twitch, не дольше 10 с), лимит как у модерации: всплеск 5, затем 1 в секунду.
+func AllowHeld(messageID, userID string) error { return resolveHeld(messageID, userID, "allow") }
+
+// DenyHeld отклоняет сообщение, которое задержал AutoMod: оно в чат не попадёт.
+func DenyHeld(messageID, userID string) error { return resolveHeld(messageID, userID, "deny") }
+
+func resolveHeld(messageID, userID, action string) error {
+	_, err := call("chat.automod", map[string]any{"messageId": messageID, "userId": userID, "action": action})
+	return err
+}
+
 // ---- модерация чата (PermChatModerate) ----
 
 // DeleteMessage удаляет сообщение зрителя из чата канала. messageID — ChatMessage.ID. Выполняется от имени стримера и синхронно:

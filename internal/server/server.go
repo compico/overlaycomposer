@@ -95,7 +95,8 @@ type Server struct {
 	driveOnce   sync.Once
 	drive       *cloud.Drive
 
-	redeem *wasmplugins.Bridge // EventSub для wasm-плагинов; nil — без Twitch или без wasm
+	redeem  *wasmplugins.Bridge // EventSub для wasm-плагинов; nil — без Twitch или без wasm
+	automod *wasmplugins.Bridge // сообщения, задержанные AutoMod, для плагинов с правом chat.automod; nil — как redeem
 
 	cmdMu sync.Mutex // chatCommands: подписка на чат ради команд wasm-плагинов
 
@@ -146,6 +147,9 @@ func New(d Deps) *Server {
 	if d.Wasm != nil && d.Twitch != nil {
 		s.redeem = wasmplugins.NewBridge(func(deliver func(id string, data any), onState func(state, detail string)) wasmplugins.Runner {
 			return d.Twitch.NewEventSub(func(r twitch.Redemption) { deliver(r.ID, r) }, onState)
+		}, d.Wasm.Publish)
+		s.automod = wasmplugins.NewBridgeFor(wasmplugins.EventAutoMod, func(deliver func(id string, data any), onState func(state, detail string)) wasmplugins.Runner {
+			return d.Twitch.NewAutoModSource(func(ev twitch.AutoModEvent) { deliver(ev.Event+"/"+ev.MessageID+"/"+ev.Status, ev) }, onState)
 		}, d.Wasm.Publish)
 	}
 	if d.Market != nil && d.Wasm != nil {
@@ -479,6 +483,9 @@ func (s *Server) Listen() (<-chan error, error) {
 }
 
 func (s *Server) Shutdown() {
+	if s.automod != nil {
+		s.automod.Close()
+	}
 	if s.redeem != nil {
 		s.redeem.Close()
 	}

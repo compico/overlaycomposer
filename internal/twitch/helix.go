@@ -37,6 +37,7 @@ const (
 	ScopeManageChatMessages = "moderator:manage:chat_messages"
 	ScopeManageBans         = "moderator:manage:banned_users"
 	ScopeManageBroadcast    = "channel:manage:broadcast" // название и категория канала
+	ScopeManageAutomod      = "moderator:manage:automod" // одобрить или отклонить сообщение, задержанное AutoMod; события automod.message.*
 )
 
 var redemptionScopes = []string{ScopeReadRedemptions, ScopeManageRedemptions}
@@ -97,10 +98,10 @@ func (m *Manager) helixWith(ctx context.Context, need []string, method, path str
 	if q == nil {
 		q = url.Values{}
 	}
-	if q.Get("broadcaster_id") == "" && !strings.HasPrefix(path, "/helix/eventsub/") && !strings.HasPrefix(path, "/helix/search/") && !strings.HasPrefix(path, "/helix/games/") {
+	if q.Get("broadcaster_id") == "" && !strings.HasPrefix(path, "/helix/eventsub/") && !strings.HasPrefix(path, "/helix/search/") && !strings.HasPrefix(path, "/helix/games/") && path != automodMessagePath {
 		q.Set("broadcaster_id", userID)
 	}
-	if strings.HasPrefix(path, "/helix/moderation/") && q.Get("moderator_id") == "" {
+	if strings.HasPrefix(path, "/helix/moderation/") && path != automodMessagePath && q.Get("moderator_id") == "" {
 		q.Set("moderator_id", userID)
 	}
 	u := m.apiBase + path
@@ -503,4 +504,18 @@ func (m *Manager) TopCategories(ctx context.Context) ([]Category, error) {
 	m.cats.top = catEntry{at: now, list: list}
 	m.cats.mu.Unlock()
 	return list, nil
+}
+
+// automodMessagePath — решение по задержанному сообщению. Запрос не берёт ни broadcaster_id, ни moderator_id: модератор — владелец токена.
+const automodMessagePath = "/helix/moderation/automod/message"
+
+// ResolveHeld одобряет (allow) или отклоняет сообщение, задержанное AutoMod. messageID и userID берутся из события automod.message.hold.
+// Нужен скоуп moderator:manage:automod (нет — ErrNeedScopes).
+func (m *Manager) ResolveHeld(ctx context.Context, messageID, userID string, allow bool) error {
+	action := "DENY"
+	if allow {
+		action = "ALLOW"
+	}
+	body := map[string]string{"user_id": userID, "msg_id": messageID, "action": action}
+	return m.helixWith(ctx, []string{ScopeManageAutomod}, http.MethodPost, automodMessagePath, nil, body, nil)
 }

@@ -233,6 +233,9 @@ func (s *Server) SyncWasm() {
 	if s.redeem != nil {
 		s.redeem.Sync(s.d.Wasm.Wants(wasmplugins.EventRedemption))
 	}
+	if s.automod != nil {
+		s.automod.Sync(s.d.Wasm.Wants(wasmplugins.EventAutoMod))
+	}
 	s.syncChatCommands()
 }
 
