@@ -386,7 +386,7 @@ func (m *Manager) Wants(typ string) bool {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	for _, p := range m.plugins {
-		if p.meta.Subscribes(typ) && (typ != EventRedemption || p.granted(PermRedeem)) && (typ != EventChatCommand || p.granted(PermChatCommandRead)) && (typ != EventChatMessage || p.granted(PermChatRead)) {
+		if p.meta.Subscribes(typ) && (typ != EventRedemption || p.granted(PermRedeem)) && (typ != EventChatCommand || p.granted(PermChatCommandRead)) && (typ != EventChatMessage || p.granted(PermChatRead)) && (typ != EventAutoMod || p.granted(PermChatAutoMod)) {
 			return true
 		}
 	}

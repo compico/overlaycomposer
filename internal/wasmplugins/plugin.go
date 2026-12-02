@@ -408,6 +408,9 @@ func (p *Plugin) Deliver(typ string, data any) bool {
 	if typ == EventRedemption && !p.granted(PermRedeem) {
 		return false
 	}
+	if typ == EventAutoMod && !p.granted(PermChatAutoMod) {
+		return false
+	}
 	if typ == EventChatCommand || typ == EventChatMessage { // идут только через DeliverCommand и DeliverChat: они проверяют разрешения
 		return false
 	}
@@ -546,6 +549,7 @@ func (p *Plugin) hostCall(ctx context.Context, op string, arg []byte) []byte {
 		"chat.delete":              PermChatModerate,
 		"chat.timeout":             PermChatModerate,
 		"chat.ban":                 PermChatModerate,
+		"chat.automod":             PermChatAutoMod,
 		"twitch.redemption.update": PermRedeem,
 	}
 	if perm, ok := need[op]; ok && !p.granted(perm) {
@@ -573,6 +577,8 @@ func (p *Plugin) hostCall(ctx context.Context, op string, arg []byte) []byte {
 		return p.opChatSend(arg)
 	case "chat.delete", "chat.timeout", "chat.ban":
 		return p.opModerate(ctx, op, arg)
+	case "chat.automod":
+		return p.opAutoMod(ctx, arg)
 	case "channel.get", "channel.update", "channel.categories", "channel.topCategories":
 		return p.opChannel(ctx, op, arg)
 	case "http.fetch":
@@ -834,6 +840,42 @@ func (p *Plugin) opModerate(ctx context.Context, op string, arg []byte) []byte {
 	defer cancel()
 	if err := p.svc.Moderate(ctx, act); err != nil {
 		p.log.Warn("chat moderation failed", "op", op, "err", err)
+		return errOut("%v", err)
+	}
+	return jsonOut(map[string]any{})
+}
+
+// chat.automod: одобрить или отклонить сообщение, задержанное AutoMod. messageId и userId плагин берёт из события chat.automod.
+// Выполняется как действие модерации стримера: тот же лимит и таймаут, Twitch сам отвергнет чужое или просроченное сообщение.
+func (p *Plugin) opAutoMod(ctx context.Context, arg []byte) []byte {
+	if p.svc.Moderate == nil {
+		return errOut("twitch is not available")
+	}
+	var a struct {
+		MessageID string `json:"messageId"`
+		UserID    string `json:"userId"`
+		Action    string `json:"action"`
+	}
+	if err := json.Unmarshal(arg, &a); err != nil {
+		return errOut("bad arguments: %v", err)
+	}
+	if !modIDRe.MatchString(a.MessageID) {
+		return errOut("messageId: message id expected")
+	}
+	if !modIDRe.MatchString(a.UserID) {
+		return errOut("userId: user id expected")
+	}
+	if a.Action != "allow" && a.Action != "deny" {
+		return errOut(`action: "allow" or "deny"`)
+	}
+	if !p.modLim.allow(time.Now(), modBurst, modEvery) {
+		p.log.Warn("chat automod: rate limit exceeded, action dropped")
+		return errOut("rate limit exceeded")
+	}
+	ctx, cancel := context.WithTimeout(ctx, modTimeout)
+	defer cancel()
+	if err := p.svc.Moderate(ctx, ModerateAction{Op: "automod." + a.Action, MessageID: a.MessageID, UserID: a.UserID}); err != nil {
+		p.log.Warn("chat automod failed", "action", a.Action, "err", err)
 		return errOut("%v", err)
 	}
 	return jsonOut(map[string]any{})

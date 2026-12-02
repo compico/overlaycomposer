@@ -61,10 +61,20 @@ type EventSub struct {
 	grace    time.Duration // keepaliveGrace; в тестах короче
 	onRedeem func(Redemption)
 	onState  func(state, detail string)
+	subs     []subSpec                               // подписки сеанса
+	need     []string                                // права стримера, без которых сеанс не открывается
+	handle   func(typ string, event json.RawMessage) // уведомление нужного типа
 
 	mu   sync.Mutex
 	seen map[string]bool
 	ring []string
+}
+
+// subSpec — подписка сеанса. Versions — в порядке предпочтения: берётся первая, которую принял Twitch.
+type subSpec struct {
+	Type      string
+	Versions  []string
+	Moderator bool // condition содержит moderator_user_id (стример)
 }
 
 // NewEventSub: onRedeem вызывается для каждого нового погашения (в одной горутине, по порядку), onState — при смене состояния.
@@ -72,7 +82,20 @@ func (m *Manager) NewEventSub(onRedeem func(Redemption), onState func(state, det
 	if onState == nil {
 		onState = func(string, string) {}
 	}
-	return &EventSub{m: m, wsURL: eventSubURL, dialer: dialWS, grace: keepaliveGrace, onRedeem: onRedeem, onState: onState, seen: map[string]bool{}}
+	e := &EventSub{m: m, wsURL: eventSubURL, dialer: dialWS, grace: keepaliveGrace, onRedeem: onRedeem, onState: onState, seen: map[string]bool{},
+		subs: []subSpec{{Type: redemptionType, Versions: []string{"1"}}}, need: redemptionScopes}
+	e.handle = func(typ string, raw json.RawMessage) {
+		if typ != redemptionType {
+			return
+		}
+		r, err := parseRedemption(raw)
+		if err != nil {
+			slog.Warn("twitch eventsub: погашение не разобрано", "err", err)
+			return
+		}
+		e.onRedeem(r)
+	}
+	return e
 }
 
 // UseURL подменяет адрес EventSub (для тестов).
@@ -182,7 +205,7 @@ func (e *EventSub) Run(ctx context.Context) {
 // session — одно соединение от подключения до разрыва. reached — дошли ли до подписки (для сброса паузы).
 func (e *EventSub) session(ctx context.Context) (reached bool, err error) {
 	// До подключения проверяем аккаунт и права: нет смысла открывать сокет, который мы не сможем подписать.
-	if _, _, _, err := e.m.streamer(ctx); err != nil {
+	if _, _, _, err := e.m.streamerWith(ctx, e.need); err != nil {
 		return false, err
 	}
 	conn, err := e.dialer(ctx, e.wsURL)
@@ -252,15 +275,7 @@ func (e *EventSub) session(ctx context.Context) (reached bool, err error) {
 			old.Close()
 			conn = next
 		case "notification":
-			if env.Payload.Subscription.Type != redemptionType {
-				continue
-			}
-			r, err := parseRedemption(env.Payload.Event)
-			if err != nil {
-				slog.Warn("twitch eventsub: погашение не разобрано", "err", err)
-				continue
-			}
-			e.onRedeem(r)
+			e.handle(env.Payload.Subscription.Type, env.Payload.Event)
 		case "revocation":
 			return subscribed, fmt.Errorf("eventsub subscription revoked: %s", env.Payload.Subscription.Status)
 		case "session_keepalive":
@@ -303,11 +318,27 @@ func (e *EventSub) subscribe(ctx context.Context, sessionID string) error {
 	if acc == nil {
 		return ErrNoAccount
 	}
-	body := map[string]any{
-		"type": redemptionType, "version": "1",
-		"condition": map[string]string{"broadcaster_user_id": acc.UserID},
-		"transport": map[string]string{"method": "websocket", "session_id": sessionID},
+	for _, s := range e.subs {
+		cond := map[string]string{"broadcaster_user_id": acc.UserID}
+		if s.Moderator {
+			cond["moderator_user_id"] = acc.UserID
+		}
+		var last error
+		for _, v := range s.Versions {
+			body := map[string]any{
+				"type": s.Type, "version": v,
+				"condition": cond,
+				"transport": map[string]string{"method": "websocket", "session_id": sessionID},
+			}
+			// 202 Accepted — тоже успех; helix принимает любой 2xx.
+			last = e.m.helixWith(ctx, e.need, http.MethodPost, "/helix/eventsub/subscriptions", nil, body, nil)
+			if last == nil || errors.Is(last, ErrNeedScopes) || errors.Is(last, ErrNoAccount) {
+				break
+			}
+		}
+		if last != nil {
+			return last
+		}
 	}
-	// 202 Accepted — тоже успех; helix принимает любой 2xx.
-	return e.m.helix(ctx, http.MethodPost, "/helix/eventsub/subscriptions", nil, body, nil)
+	return nil
 }

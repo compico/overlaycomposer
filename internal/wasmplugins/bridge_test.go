@@ -22,6 +22,27 @@ func (r *fakeRunner) Run(ctx context.Context) {
 	r.stopped.Add(1)
 }
 
+func TestBridgeForUsesItsEventType(t *testing.T) {
+	var started, stopped atomic.Int32
+	var deliver func(string, any)
+	ready := make(chan struct{})
+	var got []string
+	b := NewBridgeFor(EventAutoMod, func(d func(string, any), onState func(string, string)) Runner {
+		deliver = d
+		return &fakeRunner{started: &started, stopped: &stopped, ready: ready, onState: onState}
+	}, func(typ string, data any) int {
+		got = append(got, typ+":"+data.(string))
+		return 1
+	})
+	b.Sync(true)
+	<-ready
+	deliver("hold/m1/", "a")
+	b.Sync(false)
+	if len(got) != 1 || got[0] != "chat.automod:a" {
+		t.Fatalf("delivered: %v", got)
+	}
+}
+
 func TestBridgeStartsStopsAndDedups(t *testing.T) {
 	var started, stopped atomic.Int32
 	var deliver func(string, any)

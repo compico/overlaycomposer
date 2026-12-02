@@ -24,6 +24,8 @@ type helixFake struct {
 	calls []helixCall
 	// manageable — id наград, созданных «нашим» приложением
 	manageable map[string]bool
+	// reject — подписки EventSub, которые Twitch отвергает: ключ «тип@версия»
+	reject map[string]bool
 }
 
 func newHelixFake(t *testing.T) *helixFake {
@@ -66,7 +68,16 @@ func newHelixFake(t *testing.T) *helixFake {
 			w.WriteHeader(204)
 		case r.Method == "POST" && r.URL.Path == "/helix/moderation/bans":
 			_, _ = w.Write([]byte(`{"data":[{}]}`))
+		case r.Method == "POST" && r.URL.Path == "/helix/moderation/automod/message":
+			w.WriteHeader(204)
 		case r.Method == "POST" && r.URL.Path == "/helix/eventsub/subscriptions":
+			typ, _ := c.Body["type"].(string)
+			ver, _ := c.Body["version"].(string)
+			if f.reject[typ+"@"+ver] {
+				w.WriteHeader(400)
+				_, _ = w.Write([]byte(`{"message":"subscription type and version is not supported"}`))
+				return
+			}
 			w.WriteHeader(202)
 			_, _ = w.Write([]byte(`{"data":[{}]}`))
 		default:

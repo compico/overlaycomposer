@@ -32,8 +32,8 @@ const APIVersion = 2
 // minAPI — с какой версии API доступны право или событие (нет в карте — с первой). Плагин, который их использует, обязан
 // объявить apiVersion не ниже: так более старый хост отклонит его по версии, а не по незнакомому названию.
 var (
-	permMinAPI  = map[string]int{PermChatRead: 2, PermChatModerate: 2, PermChannel: 2, PermChatAsStreamer: 2}
-	eventMinAPI = map[string]int{EventChatMessage: 2}
+	permMinAPI  = map[string]int{PermChatRead: 2, PermChatModerate: 2, PermChannel: 2, PermChatAsStreamer: 2, PermChatAutoMod: 2}
+	eventMinAPI = map[string]int{EventChatMessage: 2, EventAutoMod: 2}
 )
 
 // APITooNewError — плагину нужна более новая версия API, чем понимает этот хост.
@@ -56,6 +56,7 @@ const (
 	PermChannel         = "twitch.channel"      // читать и менять название и категорию канала стримера, искать категории Twitch
 	PermChatModerate    = "chat.moderate"       // удалять сообщения, давать timeout и бан в чате канала (от имени стримера)
 	PermChatAsStreamer  = "chat.sendAsStreamer" // писать в чат канала от имени стримера (chat.send с "as":"streamer")
+	PermChatAutoMod     = "chat.automod"        // видеть сообщения, задержанные AutoMod, и одобрять или отклонять их (событие chat.automod, операция chat.automod)
 	PermChatRead        = "chat.read"           // получать все сообщения чата канала по умолчанию (событие chat.message)
 	maxRoutes           = 64
 	maxMetaBytes        = 64 << 10
@@ -71,6 +72,7 @@ const (
 	EventRedemption   = "twitch.redemption"
 	EventChatCommand  = "chat.command"
 	EventChatMessage  = "chat.message" // message | delete | clear | status; нужно разрешение chat.read
+	EventAutoMod      = "chat.automod" // hold | update: сообщение задержано AutoMod / по нему принято решение; нужно разрешение chat.automod
 	EventTimer        = "timer"
 	EventHTTPResponse = "http.response"
 )
@@ -82,9 +84,9 @@ var (
 	pathSegRe = regexp.MustCompile(`^[A-Za-z0-9._~-]+$`)
 )
 
-var knownPerms = map[string]bool{PermStorage: true, PermNetHTTP: true, PermNetLocal: true, PermRedeem: true, PermTimer: true, PermPublish: true, PermChat: true, PermChatCommandRead: true, PermChatRead: true, PermChatModerate: true, PermChannel: true, PermChatAsStreamer: true}
+var knownPerms = map[string]bool{PermStorage: true, PermNetHTTP: true, PermNetLocal: true, PermRedeem: true, PermTimer: true, PermPublish: true, PermChat: true, PermChatCommandRead: true, PermChatRead: true, PermChatModerate: true, PermChannel: true, PermChatAsStreamer: true, PermChatAutoMod: true}
 
-var knownEvents = map[string]bool{EventRedemption: true, EventChatCommand: true, EventChatMessage: true, EventTimer: true, EventHTTPResponse: true}
+var knownEvents = map[string]bool{EventRedemption: true, EventChatCommand: true, EventChatMessage: true, EventAutoMod: true, EventTimer: true, EventHTTPResponse: true}
 
 // Route — HTTP-маршрут плагина: он доступен как /plugins/<id>/api<Path>.
 type Route struct {
@@ -273,6 +275,9 @@ func (m *Meta) Validate() error {
 	}
 	if subs[EventChatMessage] && !perms[PermChatRead] {
 		return fmt.Errorf("subscription %q requires permission %q", EventChatMessage, PermChatRead)
+	}
+	if subs[EventAutoMod] && !perms[PermChatAutoMod] {
+		return fmt.Errorf("subscription %q requires permission %q", EventAutoMod, PermChatAutoMod)
 	}
 	if err := m.validateCommands(subs[EventChatCommand]); err != nil {
 		return err
