@@ -251,10 +251,10 @@ func TestAccountsNeedsReconnect(t *testing.T) {
 
 	// Приложение стало просить больше прав, чем выдано аккаунту стримера — нужно переподключить.
 	old := Scopes[RoleStreamer]
-	Scopes[RoleStreamer] = append(append([]string{}, old...), "channel:read:subscriptions")
+	Scopes[RoleStreamer] = append(append([]string{}, old...), "z:new")
 	defer func() { Scopes[RoleStreamer] = old }()
 	a := byRole()[RoleStreamer]
-	if !a.NeedsReconnect || len(a.MissingScopes) != 1 || a.MissingScopes[0] != "channel:read:subscriptions" {
+	if !a.NeedsReconnect || len(a.MissingScopes) != 1 || a.MissingScopes[0] != "z:new" {
 		t.Fatalf("missing scope: %+v", a)
 	}
 
