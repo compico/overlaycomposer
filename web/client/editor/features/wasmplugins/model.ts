@@ -93,6 +93,7 @@ const PERMISSION_TEXT: Record<string, string> = {
   "events.publish": "Send live events (player state, commands) to widgets and connected apps",
   "chat.send": "Write messages to your channel chat as the bot",
   "twitch.channel": "Read and change the title and category of your Twitch channel, search Twitch categories",
+  "twitch.events": "See your channel events: follows, subscriptions, gifts, bits and raids",
   "chat.automod": "See chat messages that Twitch AutoMod is holding for review, and approve or deny them as you (the streamer)",
   "chat.sendAsStreamer": "Write messages to your channel chat as you (the streamer), not as the bot",
   "chat.moderate": "Moderate your channel chat as you: delete messages, time out and ban viewers",

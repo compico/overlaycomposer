@@ -74,7 +74,10 @@ type EventSub struct {
 type subSpec struct {
 	Type      string
 	Versions  []string
-	Moderator bool // condition содержит moderator_user_id (стример)
+	Moderator bool     // condition содержит moderator_user_id (стример)
+	CondKey   string   // ключ condition с id канала; по умолчанию broadcaster_user_id (у входящих рейдов — to_broadcaster_user_id)
+	Need      []string // скоупы стримера именно для этой подписки (сверх e.need)
+	Optional  bool     // нет скоупа или Twitch отказал (например, канал не аффилиат) — подписка пропускается, остальные работают
 }
 
 // NewEventSub: onRedeem вызывается для каждого нового погашения (в одной горутине, по порядку), onState — при смене состояния.
@@ -318,8 +321,15 @@ func (e *EventSub) subscribe(ctx context.Context, sessionID string) error {
 	if acc == nil {
 		return ErrNoAccount
 	}
+	var accepted int
+	var skipped error
 	for _, s := range e.subs {
-		cond := map[string]string{"broadcaster_user_id": acc.UserID}
+		need := append(append([]string(nil), e.need...), s.Need...)
+		key := s.CondKey
+		if key == "" {
+			key = "broadcaster_user_id"
+		}
+		cond := map[string]string{key: acc.UserID}
 		if s.Moderator {
 			cond["moderator_user_id"] = acc.UserID
 		}
@@ -331,14 +341,23 @@ func (e *EventSub) subscribe(ctx context.Context, sessionID string) error {
 				"transport": map[string]string{"method": "websocket", "session_id": sessionID},
 			}
 			// 202 Accepted — тоже успех; helix принимает любой 2xx.
-			last = e.m.helixWith(ctx, e.need, http.MethodPost, "/helix/eventsub/subscriptions", nil, body, nil)
+			last = e.m.helixWith(ctx, need, http.MethodPost, "/helix/eventsub/subscriptions", nil, body, nil)
 			if last == nil || errors.Is(last, ErrNeedScopes) || errors.Is(last, ErrNoAccount) {
 				break
 			}
 		}
 		if last != nil {
-			return last
+			if !s.Optional || errors.Is(last, ErrNoAccount) {
+				return last
+			}
+			slog.Warn("twitch eventsub: подписка недоступна, пропускаю", "type", s.Type, "err", last)
+			skipped = last
+			continue
 		}
+		accepted++
+	}
+	if accepted == 0 && skipped != nil {
+		return skipped // ни одной подписки: сеанс бесполезен, пусть покажет причину (например, «connect it again»)
 	}
 	return nil
 }

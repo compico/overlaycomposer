@@ -335,6 +335,25 @@ func TestMetaValidateAutoMod(t *testing.T) {
 	}
 }
 
+func TestMetaValidateTwitchEvents(t *testing.T) {
+	m := baseMeta("ev")
+	m.Subscriptions = []string{EventTwitchEvents}
+	if m.Validate() == nil {
+		t.Fatal("подписка twitch.events без разрешения twitch.events должна отклоняться")
+	}
+	m.Permissions = []string{PermTwitchEvents}
+	if err := m.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	m.APIVersion = 1
+	if m.Validate() == nil {
+		t.Fatal("twitch.events появился в API 2")
+	}
+	if !KnownPermission(PermTwitchEvents) {
+		t.Fatal("twitch.events должно быть известным правом")
+	}
+}
+
 func TestMetaActions(t *testing.T) {
 	m := baseMeta("music")
 	m.Routes = []Route{{"POST", "/control", "ctl"}}

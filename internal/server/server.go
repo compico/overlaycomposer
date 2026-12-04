@@ -96,6 +96,7 @@ type Server struct {
 	drive       *cloud.Drive
 
 	redeem  *wasmplugins.Bridge // EventSub для wasm-плагинов; nil — без Twitch или без wasm
+	chanev  *wasmplugins.Bridge // события канала (фоллоу, подписки, рейды) для плагинов с правом twitch.events; nil — как redeem
 	automod *wasmplugins.Bridge // сообщения, задержанные AutoMod, для плагинов с правом chat.automod; nil — как redeem
 
 	cmdMu sync.Mutex // chatCommands: подписка на чат ради команд wasm-плагинов
@@ -150,6 +151,9 @@ func New(d Deps) *Server {
 		}, d.Wasm.Publish)
 		s.automod = wasmplugins.NewBridgeFor(wasmplugins.EventAutoMod, func(deliver func(id string, data any), onState func(state, detail string)) wasmplugins.Runner {
 			return d.Twitch.NewAutoModSource(func(ev twitch.AutoModEvent) { deliver(ev.Event+"/"+ev.MessageID+"/"+ev.Status, ev) }, onState)
+		}, d.Wasm.Publish)
+		s.chanev = wasmplugins.NewBridgeFor(wasmplugins.EventTwitchEvents, func(deliver func(id string, data any), onState func(state, detail string)) wasmplugins.Runner {
+			return d.Twitch.NewChannelEventsSource(func(ev twitch.ChannelEvent) { deliver(ev.ID, ev) }, onState)
 		}, d.Wasm.Publish)
 	}
 	if d.Market != nil && d.Wasm != nil {
@@ -483,6 +487,9 @@ func (s *Server) Listen() (<-chan error, error) {
 }
 
 func (s *Server) Shutdown() {
+	if s.chanev != nil {
+		s.chanev.Close()
+	}
 	if s.automod != nil {
 		s.automod.Close()
 	}

@@ -36,8 +36,11 @@ var ErrNeedScopes = errors.New("streamer account needs new Twitch permissions: c
 const (
 	ScopeManageChatMessages = "moderator:manage:chat_messages"
 	ScopeManageBans         = "moderator:manage:banned_users"
-	ScopeManageBroadcast    = "channel:manage:broadcast" // название и категория канала
-	ScopeManageAutomod      = "moderator:manage:automod" // одобрить или отклонить сообщение, задержанное AutoMod; события automod.message.*
+	ScopeManageBroadcast    = "channel:manage:broadcast"   // название и категория канала
+	ScopeReadFollowers      = "moderator:read:followers"   // события channel.follow
+	ScopeReadSubs           = "channel:read:subscriptions" // события подписок (новая, продление, подарок)
+	ScopeReadBits           = "bits:read"                  // события channel.cheer
+	ScopeManageAutomod      = "moderator:manage:automod"   // одобрить или отклонить сообщение, задержанное AutoMod; события automod.message.*
 )
 
 var redemptionScopes = []string{ScopeReadRedemptions, ScopeManageRedemptions}
