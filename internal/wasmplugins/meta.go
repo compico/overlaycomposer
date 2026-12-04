@@ -26,7 +26,8 @@ import (
 //	1 — всё до v2026.11.23.6 включительно;
 //	2 — право chat.read и событие chat.message, поле Widget.Surfaces (область виджета), право chat.moderate
 //	    (операции chat.delete, chat.timeout, chat.ban), право twitch.channel (операции channel.*), право chat.sendAsStreamer
-//	    (chat.send с "as":"streamer").
+//	    (chat.send с "as":"streamer"), право chat.automod и событие chat.automod (задержанные AutoMod сообщения, операции chat.automod),
+//	    право и событие twitch.events (фоллоу, подписки, подарки, продления, биты, входящие рейды).
 const APIVersion = 2
 
 // minAPI — с какой версии API доступны право или событие (нет в карте — с первой). Плагин, который их использует, обязан
