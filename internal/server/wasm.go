@@ -236,6 +236,9 @@ func (s *Server) SyncWasm() {
 	if s.automod != nil {
 		s.automod.Sync(s.d.Wasm.Wants(wasmplugins.EventAutoMod))
 	}
+	if s.chanev != nil {
+		s.chanev.Sync(s.d.Wasm.Wants(wasmplugins.EventTwitchEvents))
+	}
 	s.syncChatCommands()
 }
 

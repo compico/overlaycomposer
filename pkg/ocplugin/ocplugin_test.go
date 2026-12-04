@@ -481,6 +481,25 @@ func TestOnAutoMod(t *testing.T) {
 	}
 }
 
+func TestOnChannelEvent(t *testing.T) {
+	useFakeHost(t)
+	p := New(Meta{ID: "ce", Name: "C", Version: "0.1.0", Permissions: []string{PermTwitchEvents}})
+	var got []ChannelEvent
+	p.OnChannelEvent(func(e ChannelEvent) { got = append(got, e) })
+	if m := string(p.metaJSON()); !strings.Contains(m, `"twitch.events"`) || !strings.Contains(m, `"apiVersion":2`) {
+		t.Fatalf("подписка и API 2: %s", m)
+	}
+	p.dispatch("on_event", []byte(`{"type":"twitch.events","data":{"kind":"gift","id":"g1","anonymous":true,"tier":"1","count":5,"at":"2026-12-04T11:00:00Z"}}`))
+	p.dispatch("on_event", []byte(`{"type":"twitch.events","data":{"kind":"raid","id":"r1","userId":"9","login":"raider","name":"Raider","count":33}}`))
+	if len(got) != 2 || got[0].Kind != ChannelGift || !got[0].Anonymous || got[0].Count != 5 || got[1].Kind != ChannelRaid || got[1].Login != "raider" {
+		t.Fatalf("%+v", got)
+	}
+	current = nil
+	if strings.Contains(string(New(Meta{ID: "x", Name: "X", Version: "1.0.0"}).metaJSON()), "twitch.events") {
+		t.Fatal("без OnChannelEvent подписки быть не должно")
+	}
+}
+
 func TestResolveHeld(t *testing.T) {
 	f := useFakeHost(t)
 	if err := AllowHeld("m1", "7"); err != nil {
@@ -541,6 +560,11 @@ func TestAPIVersionNeeded(t *testing.T) {
 	am := New(Meta{ID: "am", Name: "A", Version: "0.1.0", Permissions: []string{PermChatAutoMod}})
 	if v := apiOf(am); v != 2 {
 		t.Fatalf("сообщения AutoMod — API 2, получили %d", v)
+	}
+	current = nil
+	te := New(Meta{ID: "te", Name: "T", Version: "0.1.0", Permissions: []string{PermTwitchEvents}})
+	if v := apiOf(te); v != 2 {
+		t.Fatalf("события канала — API 2, получили %d", v)
 	}
 	current = nil
 	as := New(Meta{ID: "as", Name: "A", Version: "0.1.0", Permissions: []string{PermChatAsStreamer}})

@@ -52,6 +52,8 @@ const (
 	// PermChatAutoMod — видеть сообщения, которые AutoMod Twitch задержал до решения модератора (OnAutoMod), и одобрять или
 	// отклонять их (AllowHeld, DenyHeld) от имени стримера. Эти сообщения в обычный чат (OnChatMessage) не попадают.
 	PermChatAutoMod = "chat.automod"
+	// PermTwitchEvents — видеть события канала: фоллоу, подписки, подарки, продления, биты и входящие рейды (OnChannelEvent). Только чтение.
+	PermTwitchEvents = "twitch.events"
 )
 
 const (
@@ -61,6 +63,7 @@ const (
 	eventChatCommand  = "chat.command"
 	eventChatMessage  = "chat.message"
 	eventAutoMod      = "chat.automod"
+	eventChannel      = "twitch.events"
 	eventTimer        = "timer"
 	eventHTTPResponse = "http.response"
 )
@@ -287,6 +290,32 @@ type AutoModEvent struct {
 	Status     string        `json:"status,omitempty"`
 }
 
+// Виды ChannelEvent.Kind.
+const (
+	ChannelFollow = "follow"
+	ChannelSub    = "sub"   // новая подписка (подаренные приходят как ChannelGift, не по одной)
+	ChannelResub  = "resub" // продление с сообщением: Count — месяцев всего
+	ChannelGift   = "gift"  // подарены подписки: Count — сколько
+	ChannelCheer  = "cheer" // биты: Count — сколько
+	ChannelRaid   = "raid"  // входящий рейд: Count — зрителей, ник — канал, откуда пришли
+)
+
+// ChannelEvent — событие канала для плагина с PermTwitchEvents. Анонимные подарки и биты приходят с Anonymous=true и пустыми UserID, Login, Name.
+// ID уникален для события. Ники и сообщения — данные зрителей: им нельзя доверять.
+type ChannelEvent struct {
+	Kind      string    `json:"kind"`
+	ID        string    `json:"id"`
+	UserID    string    `json:"userId"`
+	Login     string    `json:"login"`
+	Name      string    `json:"name"`
+	Anonymous bool      `json:"anonymous"`
+	Tier      string    `json:"tier"` // подписки: 1, 2 или 3
+	Count     int       `json:"count"`
+	Streak    int       `json:"streak"`  // resub: месяцев подряд, если зритель его открыл
+	Message   string    `json:"message"` // resub и cheer: сообщение зрителя
+	At        time.Time `json:"at"`
+}
+
 // ChatCommand — команда зрителя в чате («!np арг1 арг2»). Приходит только для команд из Meta.Commands.
 type ChatCommand struct {
 	Command       string   `json:"command"` // «np» для «!np»: без «!», в нижнем регистре
@@ -321,6 +350,7 @@ type Plugin struct {
 	onCmd     func(ChatCommand)
 	onChat    func(ChatEvent)
 	onAutoMod func(AutoModEvent)
+	onChannel func(ChannelEvent)
 	timers    map[string]func()
 	fetches   map[string]func(HTTPResponse)
 	config    json.RawMessage
@@ -377,6 +407,11 @@ func (p *Plugin) OnChatMessage(f func(ChatEvent)) { p.onChat = f }
 // (приложение попросит переподключить аккаунт само). В OnChatMessage такие сообщения не приходят.
 func (p *Plugin) OnAutoMod(f func(AutoModEvent)) { p.onAutoMod = f }
 
+// OnChannelEvent принимает события канала: фоллоу, подписки, подарки, продления, биты и входящие рейды. Нужны разрешение PermTwitchEvents
+// и его выдача пользователем; Twitch-аккаунту стримера — права на чтение фоллоу, подписок и битсов (приложение попросит переподключить
+// аккаунт само). Недоступные виды (канал не аффилиат, права не выданы) просто не приходят.
+func (p *Plugin) OnChannelEvent(f func(ChannelEvent)) { p.onChannel = f }
+
 // OnTimer вызывается, когда сработал таймер с этим id (см. SetTimer). Нужно разрешение PermTimer.
 func (p *Plugin) OnTimer(id string, f func()) { p.timers[id] = f }
 
@@ -396,9 +431,9 @@ type metaOut struct {
 // apiVersionNeeded — какая версия API плагинов нужна этому плагину: хост старее отклонит его с просьбой обновить приложение.
 func (p *Plugin) apiVersionNeeded() int {
 	v := apiVersion
-	needsChat := p.onChat != nil || p.onAutoMod != nil
+	needsChat := p.onChat != nil || p.onAutoMod != nil || p.onChannel != nil
 	for _, perm := range p.meta.Permissions {
-		needsChat = needsChat || perm == PermChatRead || perm == PermChatModerate || perm == PermChannel || perm == PermChatAsStreamer || perm == PermChatAutoMod
+		needsChat = needsChat || perm == PermChatRead || perm == PermChatModerate || perm == PermChannel || perm == PermChatAsStreamer || perm == PermChatAutoMod || perm == PermTwitchEvents
 	}
 	if needsChat && v < apiChatRead {
 		v = apiChatRead
@@ -419,6 +454,9 @@ func (p *Plugin) metaJSON() []byte {
 	}
 	if p.onAutoMod != nil {
 		out.Subscriptions = append(out.Subscriptions, eventAutoMod)
+	}
+	if p.onChannel != nil {
+		out.Subscriptions = append(out.Subscriptions, eventChannel)
 	}
 	b, _ := json.Marshal(out)
 	return b
@@ -503,6 +541,11 @@ func (p *Plugin) onEvent(arg []byte) {
 		var a AutoModEvent
 		if p.onAutoMod != nil && json.Unmarshal(ev.Data, &a) == nil {
 			run(func() { p.onAutoMod(a) })
+		}
+	case eventChannel:
+		var c ChannelEvent
+		if p.onChannel != nil && json.Unmarshal(ev.Data, &c) == nil {
+			run(func() { p.onChannel(c) })
 		}
 	case eventTimer:
 		var t struct {

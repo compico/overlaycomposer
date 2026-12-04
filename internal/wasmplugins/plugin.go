@@ -411,6 +411,9 @@ func (p *Plugin) Deliver(typ string, data any) bool {
 	if typ == EventAutoMod && !p.granted(PermChatAutoMod) {
 		return false
 	}
+	if typ == EventTwitchEvents && !p.granted(PermTwitchEvents) {
+		return false
+	}
 	if typ == EventChatCommand || typ == EventChatMessage { // идут только через DeliverCommand и DeliverChat: они проверяют разрешения
 		return false
 	}

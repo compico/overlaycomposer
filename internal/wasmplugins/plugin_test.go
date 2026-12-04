@@ -800,6 +800,35 @@ func TestChatAutoMod(t *testing.T) {
 	}
 }
 
+func TestDeliverTwitchEvents(t *testing.T) {
+	meta := baseMeta("ev")
+	meta.Permissions = []string{PermTwitchEvents}
+	meta.Subscriptions = []string{EventTwitchEvents}
+	var mu sync.Mutex
+	var got []string
+	mod := &fakeModule{meta: meta, handler: func(_ *fakeInst, _ string, arg []byte) ([]byte, error) {
+		mu.Lock()
+		got = append(got, string(arg))
+		mu.Unlock()
+		return nil, nil
+	}}
+	p := newTestPlugin(t, mod, Services{})
+	ev := map[string]any{"kind": "follow", "id": "f1", "login": "viewer"}
+	if p.Deliver(EventTwitchEvents, ev) {
+		t.Fatal("без разрешения twitch.events событие не доставляется")
+	}
+	p.setGrants([]string{PermTwitchEvents})
+	if !p.Deliver(EventTwitchEvents, ev) {
+		t.Fatal("подписка и разрешение есть: событие должно быть доставлено")
+	}
+	waitFor(t, "twitch event", func() bool { mu.Lock(); defer mu.Unlock(); return len(got) == 1 })
+	mu.Lock()
+	defer mu.Unlock()
+	if !strings.Contains(got[0], `"type":"twitch.events"`) || !strings.Contains(got[0], `"login":"viewer"`) {
+		t.Fatalf("событие: %s", got[0])
+	}
+}
+
 func TestDeliverAutoMod(t *testing.T) {
 	meta := baseMeta("mod")
 	meta.Permissions = []string{PermChatAutoMod}
