@@ -19,6 +19,7 @@ import (
 
 	"github.com/fasthttp/websocket"
 
+	"github.com/compico/overlaycomposer/internal/emotes"
 	"github.com/compico/overlaycomposer/internal/twitch"
 )
 
@@ -106,12 +107,20 @@ type Service struct {
 	lastError string
 	botUserID string // кэш для FromBot
 
+	emotes      splitter // смайлы 7TV/BTTV/FFZ; nil — выключены (в тестах)
+	closeEmotes func()
+
 	wmu     sync.Mutex // сериализует открытие writer-ов и учёт лимитов
 	writers map[string]*writer
 	recent  map[string]time.Time // ключ дедупа ответов
 }
 
-func New(tw Twitch) *Service { return newService(tw, dialTwitch) }
+func New(tw Twitch) *Service {
+	s := newService(tw, dialTwitch)
+	r := emotes.New(emotes.HTTPGetter(&http.Client{Timeout: 10 * time.Second}))
+	s.emotes, s.closeEmotes = r, r.Close
+	return s
+}
 
 // NewWithDialer — как New, но с подменой соединения (для тестов).
 func NewWithDialer(tw Twitch, dial Dialer) *Service { return newService(tw, dial) }
@@ -127,6 +136,9 @@ func newService(tw Twitch, dial Dialer) *Service {
 // Close останавливает все соединения.
 func (s *Service) Close() {
 	s.cancel()
+	if s.closeEmotes != nil {
+		s.closeEmotes()
+	}
 	s.mu.Lock()
 	if s.rd != nil {
 		_ = s.rd.close()
@@ -376,6 +388,9 @@ func (s *Service) onReaderLine(c *client, l ircLine) error {
 			return nil
 		}
 		m.FromBot = s.isBot(m.UserID)
+		if s.emotes != nil {
+			m.Parts = withThirdParty(s.emotes, m.RoomID, m.Parts)
+		}
 		s.emit(m.Channel, Event{Name: "message", Channel: m.Channel, Message: &m})
 	case "CLEARMSG":
 		if len(l.Params) > 0 && strings.HasPrefix(l.Params[0], "#") {
