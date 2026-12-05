@@ -2,7 +2,10 @@ package chat
 
 import (
 	"reflect"
+	"strings"
 	"testing"
+
+	"github.com/compico/overlaycomposer/internal/emotes"
 )
 
 func TestBuildPartsSplitsTextAndEmotes(t *testing.T) {
@@ -51,5 +54,58 @@ func TestEmoteURLRejectsOddIDs(t *testing.T) {
 	}
 	if EmoteURL("emotesv2_abc123") == "" {
 		t.Fatal("настоящий id вида emotesv2_… должен работать")
+	}
+}
+
+type fakeSplitter map[string]*emotes.Emote
+
+func (f fakeSplitter) Split(_ string, text string) []emotes.Segment {
+	var segs []emotes.Segment
+	for i, w := range strings.Split(text, " ") {
+		if i > 0 {
+			segs = append(segs, emotes.Segment{Text: " "})
+		}
+		if e, ok := f[w]; ok {
+			segs = append(segs, emotes.Segment{Emote: e})
+		} else if w != "" {
+			segs = append(segs, emotes.Segment{Text: w})
+		}
+	}
+	return segs
+}
+
+func TestWithThirdPartyReplacesWordsAndKeepsTwitchEmotes(t *testing.T) {
+	sp := fakeSplitter{
+		"KEKW": {ID: "a1", Name: "KEKW", URL: "https://cdn.7tv.app/emote/a1/3x.webp", Provider: "7tv"},
+		"Hat":  {ID: "b2", Name: "Hat", URL: "https://cdn.betterttv.net/emote/b2/3x.webp", Provider: "bttv", ZeroWidth: true},
+	}
+	in := []Part{{Text: "go KEKW Hat now "}, {Emote: "25", Name: "Kappa", URL: EmoteURL("25")}, {Text: "KEKW"}}
+	got := withThirdParty(sp, "42", in)
+	want := []Part{
+		{Text: "go"}, {Text: " "},
+		{Emote: "a1", Name: "KEKW", URL: "https://cdn.7tv.app/emote/a1/3x.webp", Provider: "7tv"},
+		{Text: " "},
+		{Emote: "b2", Name: "Hat", URL: "https://cdn.betterttv.net/emote/b2/3x.webp", Provider: "bttv", ZeroWidth: true},
+		{Text: " "}, {Text: "now"}, {Text: " "},
+		{Emote: "25", Name: "Kappa", URL: EmoteURL("25")},
+		{Emote: "a1", Name: "KEKW", URL: "https://cdn.7tv.app/emote/a1/3x.webp", Provider: "7tv"},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("\n got %+v\nwant %+v", got, want)
+	}
+	// слово «KEKW» в куске Twitch-смайла не трогается, пустой текст не ломает
+	if got := withThirdParty(sp, "42", []Part{{Text: ""}}); len(got) != 1 {
+		t.Fatalf("%+v", got)
+	}
+}
+
+func TestMessageFromRoomID(t *testing.T) {
+	l, ok := parseLine("@room-id=42;id=m1;user-id=7;display-name=V :v!v@v.tmi.twitch.tv PRIVMSG #chan :hi")
+	if !ok {
+		t.Fatal("строка не разобрана")
+	}
+	m, ok := messageFrom(l)
+	if !ok || m.RoomID != "42" {
+		t.Fatalf("%v %+v", ok, m)
 	}
 }

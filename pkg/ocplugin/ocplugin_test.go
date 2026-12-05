@@ -573,3 +573,15 @@ func TestAPIVersionNeeded(t *testing.T) {
 	}
 	current = nil
 }
+
+func TestChatPartThirdPartyFields(t *testing.T) {
+	var ev ChatEvent
+	raw := `{"event":"message","message":{"text":"x","parts":[{"text":"hi "},{"emote":"a1","name":"KEKW","url":"https://cdn.7tv.app/emote/a1/3x.webp","provider":"7tv","zeroWidth":true}]}}`
+	if err := json.Unmarshal([]byte(raw), &ev); err != nil {
+		t.Fatal(err)
+	}
+	p := ev.Message.Parts[1]
+	if p.Provider != "7tv" || !p.ZeroWidth || p.Emote != "a1" || ev.Message.Parts[0].Provider != "" {
+		t.Fatalf("%+v", ev.Message.Parts)
+	}
+}

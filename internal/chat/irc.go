@@ -123,7 +123,8 @@ type Message struct {
 	IsSub         bool     `json:"isSub"`
 	FirstMsg      bool     `json:"firstMsg"`
 	Emotes        []Emote  `json:"emotes"`
-	Parts         []Part   `json:"parts"`             // текст, нарезанный на обычные куски и смайлы со ссылками на картинки
+	Parts         []Part   `json:"parts"`             // текст, нарезанный на обычные куски и смайлы (Twitch, 7TV, BTTV, FFZ) со ссылками на картинки
+	RoomID        string   `json:"-"`                 // id канала Twitch (тег room-id): по нему выбираются смайлы канала
 	ReplyTo       string   `json:"replyTo,omitempty"` // id сообщения, на которое это ответ
 	Timestamp     int64    `json:"timestamp"`         // мс
 	FromBot       bool     `json:"fromBot"`           // написано подключённым аккаунтом бота (чтобы не реагировать на себя)
@@ -165,7 +166,7 @@ func messageFrom(l ircLine) (Message, bool) {
 		ID: t["id"], Channel: strings.ToLower(l.Params[0][1:]), UserID: t["user-id"],
 		Login: login(l.Prefix), DisplayName: t["display-name"], Color: t["color"],
 		Text: l.Params[1], Badges: []string{}, FirstMsg: t["first-msg"] == "1", ReplyTo: t["reply-parent-msg-id"],
-		Emotes: parseEmotes(t["emotes"]),
+		Emotes: parseEmotes(t["emotes"]), RoomID: t["room-id"],
 	}
 	if m.DisplayName == "" {
 		m.DisplayName = m.Login

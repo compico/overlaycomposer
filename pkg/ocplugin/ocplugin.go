@@ -223,12 +223,16 @@ type ChatEmote struct {
 	End   int    `json:"end"`
 }
 
-// ChatPart — кусок текста сообщения: обычный текст (Text) или смайл Twitch (Emote) с готовой ссылкой на картинку (URL).
+// ChatPart — кусок текста сообщения: обычный текст (Text) или смайл (Emote) с готовой ссылкой на картинку (URL). Смайлы Twitch
+// приходят из тегов сообщения, смайлы 7TV, BTTV и FFZ сервер находит по словам текста (наборы канала и глобальные).
 type ChatPart struct {
 	Text  string `json:"text,omitempty"`
-	Emote string `json:"emote,omitempty"` // id смайла
+	Emote string `json:"emote,omitempty"` // id смайла (у Twitch число, у остальных id сервиса)
 	Name  string `json:"name,omitempty"`  // как смайл написан в тексте («Kappa»)
 	URL   string `json:"url,omitempty"`
+
+	Provider  string `json:"provider,omitempty"`  // пусто — Twitch; "7tv", "bttv" или "ffz"
+	ZeroWidth bool   `json:"zeroWidth,omitempty"` // смайл рисуется поверх предыдущего (7TV и BTTV «нулевой ширины»); выводите его так же
 }
 
 // ChatMessage — сообщение чата. Текст, ники и всё остальное — данные зрителей: им нельзя доверять.
