@@ -65,8 +65,46 @@ type Services struct {
 	Log        *slog.Logger
 	// Events — брокер событий для events.publish; nil — публикация недоступна.
 	Events EventBus
-	// Say пишет в чат канала стримера от имени бота (chat.send); nil — недоступно. Вызывается в отдельной горутине.
-	Say func(ctx context.Context, text, replyTo string) error
+	// Moderate выполняет действие модерации чата от имени стримера (chat.moderate); nil — недоступно. Вызывается синхронно,
+	// с таймаутом, чтобы плагин узнал результат.
+	Moderate func(ctx context.Context, a ModerateAction) error
+	// Channel — название и категория канала стримера, поиск категорий (twitch.channel); nil — недоступно. Вызывается синхронно.
+	Channel ChannelAPI
+	// Say пишет в чат канала стримера от имени бота, а при asStreamer — от имени стримера (chat.send); nil — недоступно. Вызывается в отдельной горутине.
+	Say func(ctx context.Context, text, replyTo string, asStreamer bool) error
+}
+
+// Category — категория (игра) Twitch.
+type Category struct {
+	ID     string `json:"id"`
+	Name   string `json:"name"`
+	BoxArt string `json:"boxArt"`
+}
+
+// ChannelInfo — название и категория канала.
+type ChannelInfo struct {
+	Title    string `json:"title"`
+	GameID   string `json:"gameId"`
+	GameName string `json:"gameName"`
+	BoxArt   string `json:"boxArt"`
+}
+
+// ChannelAPI — операции с каналом стримера; реализует Twitch-менеджер приложения. Проверку аргументов и кэш делает он же,
+// хост плагинов отвечает за право и частоту вызовов.
+type ChannelAPI interface {
+	Info(ctx context.Context) (ChannelInfo, error)
+	Update(ctx context.Context, title, gameID *string) error
+	Search(ctx context.Context, query string, first int) ([]Category, error)
+	Top(ctx context.Context) ([]Category, error)
+}
+
+// ModerateAction — действие модерации: Op — "delete" (MessageID), "timeout" (UserID, Seconds 1..1209600) или "ban" (UserID).
+type ModerateAction struct {
+	Op        string
+	MessageID string
+	UserID    string
+	Seconds   int
+	Reason    string
 }
 
 // EventBus — то, что плагинам нужно от брокера событий (его реализует *events.Broker).
@@ -144,6 +182,10 @@ type Plugin struct {
 	chatMu     sync.Mutex // ограничитель chat.send
 	chatTokens float64
 	chatLast   time.Time
+
+	modLim    limiter // chat.delete/timeout/ban
+	searchLim limiter // channel.categories, channel.topCategories
+	updateLim limiter // channel.update
 
 	infly chan struct{}
 	http  *http.Client
@@ -366,7 +408,13 @@ func (p *Plugin) Deliver(typ string, data any) bool {
 	if typ == EventRedemption && !p.granted(PermRedeem) {
 		return false
 	}
-	if typ == EventChatCommand { // команды идут только через DeliverCommand: он проверяет, просил ли плагин именно эту
+	if typ == EventAutoMod && !p.granted(PermChatAutoMod) {
+		return false
+	}
+	if typ == EventTwitchEvents && !p.granted(PermTwitchEvents) {
+		return false
+	}
+	if typ == EventChatCommand || typ == EventChatMessage { // идут только через DeliverCommand и DeliverChat: они проверяют разрешения
 		return false
 	}
 	return p.enqueue(typ, data)
@@ -378,6 +426,15 @@ func (p *Plugin) DeliverCommand(c ChatCommand) bool {
 		return false
 	}
 	return p.enqueue(EventChatCommand, c)
+}
+
+// DeliverChat доставляет событие чата (data — chat.Event: message, delete, clear или status) плагину, если он подписан на
+// chat.message и получил chat.read.
+func (p *Plugin) DeliverChat(data any) bool {
+	if !p.meta.Subscribes(EventChatMessage) || !p.granted(PermChatRead) {
+		return false
+	}
+	return p.enqueue(EventChatMessage, data)
 }
 
 func (p *Plugin) enqueue(typ string, data any) bool {
@@ -488,7 +545,14 @@ func (p *Plugin) hostCall(ctx context.Context, op string, arg []byte) []byte {
 		"storage.get": PermStorage, "storage.set": PermStorage, "storage.delete": PermStorage,
 		"timer.set": PermTimer, "timer.clear": PermTimer,
 		"events.publish":           PermPublish,
-		"chat.send":                PermChat,
+		"channel.get":              PermChannel,
+		"channel.update":           PermChannel,
+		"channel.categories":       PermChannel,
+		"channel.topCategories":    PermChannel,
+		"chat.delete":              PermChatModerate,
+		"chat.timeout":             PermChatModerate,
+		"chat.ban":                 PermChatModerate,
+		"chat.automod":             PermChatAutoMod,
 		"twitch.redemption.update": PermRedeem,
 	}
 	if perm, ok := need[op]; ok && !p.granted(perm) {
@@ -514,6 +578,12 @@ func (p *Plugin) hostCall(ctx context.Context, op string, arg []byte) []byte {
 		return p.opPublish(arg)
 	case "chat.send":
 		return p.opChatSend(arg)
+	case "chat.delete", "chat.timeout", "chat.ban":
+		return p.opModerate(ctx, op, arg)
+	case "chat.automod":
+		return p.opAutoMod(ctx, arg)
+	case "channel.get", "channel.update", "channel.categories", "channel.topCategories":
+		return p.opChannel(ctx, op, arg)
 	case "http.fetch":
 		return p.opFetch(arg)
 	case "twitch.redemption.update":
@@ -652,9 +722,22 @@ func (p *Plugin) opChatSend(arg []byte) []byte {
 	var a struct {
 		Text    string `json:"text"`
 		ReplyTo string `json:"replyTo"` // id сообщения (ChatCommand.MessageID): ответ реплаем
+		As      string `json:"as"`      // "" — от бота; "streamer" — от имени стримера (отдельное право)
 	}
 	if err := json.Unmarshal(arg, &a); err != nil {
 		return errOut("bad arguments: %v", err)
+	}
+	perm := PermChat
+	switch a.As {
+	case "":
+	case "streamer":
+		perm = PermChatAsStreamer
+	default:
+		return errOut(`as: "streamer" or empty`)
+	}
+	if !p.granted(perm) {
+		p.log.Warn("operation denied: permission not granted", "op", "chat.send", "permission", perm)
+		return errOut("permission denied: %s", perm)
 	}
 	if a.ReplyTo != "" && !replyIDRe.MatchString(a.ReplyTo) {
 		return errOut("replyTo: message id expected")
@@ -667,15 +750,219 @@ func (p *Plugin) opChatSend(arg []byte) []byte {
 		p.log.Warn("chat.send: rate limit exceeded, message dropped")
 		return errOut("rate limit exceeded")
 	}
-	say, ctx := p.svc.Say, p.ctx
+	say, ctx, asStreamer := p.svc.Say, p.ctx, a.As == "streamer"
 	go func() {
 		ctx, cancel := context.WithTimeout(ctx, chatTimeout)
 		defer cancel()
-		if err := say(ctx, text, a.ReplyTo); err != nil {
+		if err := say(ctx, text, a.ReplyTo, asStreamer); err != nil {
 			p.log.Warn("chat.send: message was not sent", "err", err)
 		}
 	}()
 	return jsonOut(map[string]any{})
+}
+
+// chat.delete / chat.timeout / chat.ban: модерация от имени стримера. Хост сам выбирает канал и аккаунт, проверяет форматы
+// идентификаторов и режет частоту (всплеск modBurst, затем одно действие в modEvery), чтобы зависший виджет не завалил Twitch.
+const (
+	modBurst   = 5
+	modEvery   = time.Second
+	modTimeout = 10 * time.Second
+	modMaxSecs = 1209600 // 14 дней — предел Twitch
+	modMaxWhy  = 500
+)
+
+var modIDRe = regexp.MustCompile(`^[0-9A-Za-z_-]{1,64}$`)
+
+// limiter — ведро токенов: всплеск burst, затем одно действие в every. Нулевое значение готово к работе.
+type limiter struct {
+	mu     sync.Mutex
+	tokens float64
+	last   time.Time
+}
+
+func (l *limiter) allow(now time.Time, burst int, every time.Duration) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.last.IsZero() {
+		l.tokens = float64(burst)
+	} else {
+		l.tokens += float64(now.Sub(l.last)) / float64(every)
+		if l.tokens > float64(burst) {
+			l.tokens = float64(burst)
+		}
+	}
+	l.last = now
+	if l.tokens < 1 {
+		return false
+	}
+	l.tokens--
+	return true
+}
+
+func (p *Plugin) opModerate(ctx context.Context, op string, arg []byte) []byte {
+	if p.svc.Moderate == nil {
+		return errOut("twitch is not available")
+	}
+	var a struct {
+		MessageID string `json:"messageId"`
+		UserID    string `json:"userId"`
+		Seconds   int    `json:"seconds"`
+		Reason    string `json:"reason"`
+	}
+	if err := json.Unmarshal(arg, &a); err != nil {
+		return errOut("bad arguments: %v", err)
+	}
+	act := ModerateAction{Op: strings.TrimPrefix(op, "chat.")}
+	switch op {
+	case "chat.delete":
+		if !modIDRe.MatchString(a.MessageID) {
+			return errOut("messageId: message id expected")
+		}
+		act.MessageID = a.MessageID
+	case "chat.timeout", "chat.ban":
+		if !modIDRe.MatchString(a.UserID) {
+			return errOut("userId: user id expected")
+		}
+		act.UserID = a.UserID
+		if op == "chat.timeout" {
+			if a.Seconds < 1 || a.Seconds > modMaxSecs {
+				return errOut("seconds: 1..%d", modMaxSecs)
+			}
+			act.Seconds = a.Seconds
+		}
+		if utf8.RuneCountInString(a.Reason) > modMaxWhy {
+			return errOut("reason: up to %d characters", modMaxWhy)
+		}
+		act.Reason = a.Reason
+	}
+	if !p.modLim.allow(time.Now(), modBurst, modEvery) {
+		p.log.Warn("chat moderation: rate limit exceeded, action dropped", "op", op)
+		return errOut("rate limit exceeded")
+	}
+	ctx, cancel := context.WithTimeout(ctx, modTimeout)
+	defer cancel()
+	if err := p.svc.Moderate(ctx, act); err != nil {
+		p.log.Warn("chat moderation failed", "op", op, "err", err)
+		return errOut("%v", err)
+	}
+	return jsonOut(map[string]any{})
+}
+
+// chat.automod: одобрить или отклонить сообщение, задержанное AutoMod. messageId и userId плагин берёт из события chat.automod.
+// Выполняется как действие модерации стримера: тот же лимит и таймаут, Twitch сам отвергнет чужое или просроченное сообщение.
+func (p *Plugin) opAutoMod(ctx context.Context, arg []byte) []byte {
+	if p.svc.Moderate == nil {
+		return errOut("twitch is not available")
+	}
+	var a struct {
+		MessageID string `json:"messageId"`
+		UserID    string `json:"userId"`
+		Action    string `json:"action"`
+	}
+	if err := json.Unmarshal(arg, &a); err != nil {
+		return errOut("bad arguments: %v", err)
+	}
+	if !modIDRe.MatchString(a.MessageID) {
+		return errOut("messageId: message id expected")
+	}
+	if !modIDRe.MatchString(a.UserID) {
+		return errOut("userId: user id expected")
+	}
+	if a.Action != "allow" && a.Action != "deny" {
+		return errOut(`action: "allow" or "deny"`)
+	}
+	if !p.modLim.allow(time.Now(), modBurst, modEvery) {
+		p.log.Warn("chat automod: rate limit exceeded, action dropped")
+		return errOut("rate limit exceeded")
+	}
+	ctx, cancel := context.WithTimeout(ctx, modTimeout)
+	defer cancel()
+	if err := p.svc.Moderate(ctx, ModerateAction{Op: "automod." + a.Action, MessageID: a.MessageID, UserID: a.UserID}); err != nil {
+		p.log.Warn("chat automod failed", "action", a.Action, "err", err)
+		return errOut("%v", err)
+	}
+	return jsonOut(map[string]any{})
+}
+
+// channel.*: название и категория канала стримера, поиск категорий. Хост отвечает за право и частоту: поиск — всплеск 5, затем
+// 1 в секунду (кэш и минимальная длина запроса — в Twitch-менеджере), изменение — всплеск 3, затем 1 в 2 секунды.
+const (
+	searchBurst   = 5
+	searchEvery   = time.Second
+	updateBurst   = 3
+	updateEvery   = 2 * time.Second
+	channelWait   = 10 * time.Second
+	maxCategories = 100
+)
+
+func (p *Plugin) opChannel(ctx context.Context, op string, arg []byte) []byte {
+	if p.svc.Channel == nil {
+		return errOut("twitch is not available")
+	}
+	var a struct {
+		Title  *string `json:"title"`
+		GameID *string `json:"gameId"`
+		Query  string  `json:"query"`
+		First  int     `json:"first"`
+	}
+	if len(arg) > 0 {
+		if err := json.Unmarshal(arg, &a); err != nil {
+			return errOut("bad arguments: %v", err)
+		}
+	}
+	if a.First < 0 || a.First > maxCategories {
+		return errOut("first: 1..%d", maxCategories)
+	}
+	now := time.Now()
+	switch op {
+	case "channel.update":
+		if !p.updateLim.allow(now, updateBurst, updateEvery) {
+			return errOut("rate limit exceeded")
+		}
+	case "channel.categories", "channel.topCategories":
+		if !p.searchLim.allow(now, searchBurst, searchEvery) {
+			return errOut("rate limit exceeded")
+		}
+	}
+	ctx, cancel := context.WithTimeout(ctx, channelWait)
+	defer cancel()
+	var (
+		out any
+		err error
+	)
+	switch op {
+	case "channel.get":
+		out, err = p.svc.Channel.Info(ctx)
+	case "channel.update":
+		if err = p.svc.Channel.Update(ctx, a.Title, a.GameID); err == nil {
+			out = map[string]any{}
+		}
+	case "channel.categories":
+		var cs []Category
+		if cs, err = p.svc.Channel.Search(ctx, a.Query, a.First); err == nil {
+			out = map[string]any{"categories": nonNil(cs)}
+		}
+	case "channel.topCategories":
+		var cs []Category
+		if cs, err = p.svc.Channel.Top(ctx); err == nil {
+			if a.First > 0 && len(cs) > a.First {
+				cs = cs[:a.First]
+			}
+			out = map[string]any{"categories": nonNil(cs)}
+		}
+	}
+	if err != nil {
+		p.log.Warn("channel: operation failed", "op", op, "err", err)
+		return errOut("%v", err)
+	}
+	return jsonOut(out)
+}
+
+func nonNil(cs []Category) []Category {
+	if cs == nil {
+		return []Category{}
+	}
+	return cs
 }
 
 func (p *Plugin) opTimerSet(arg []byte) []byte {

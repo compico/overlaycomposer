@@ -95,7 +95,9 @@ type Server struct {
 	driveOnce   sync.Once
 	drive       *cloud.Drive
 
-	redeem *wasmplugins.Bridge // EventSub для wasm-плагинов; nil — без Twitch или без wasm
+	redeem  *wasmplugins.Bridge // EventSub для wasm-плагинов; nil — без Twitch или без wasm
+	chanev  *wasmplugins.Bridge // события канала (фоллоу, подписки, рейды) для плагинов с правом twitch.events; nil — как redeem
+	automod *wasmplugins.Bridge // сообщения, задержанные AutoMod, для плагинов с правом chat.automod; nil — как redeem
 
 	cmdMu sync.Mutex // chatCommands: подписка на чат ради команд wasm-плагинов
 
@@ -106,6 +108,7 @@ type Server struct {
 	pluginAuth func(plugin, source string) string // подмена authorizePlugin в тестах
 
 	deckMu              sync.Mutex // сохранение раскладки deck
+	dashMu              sync.Mutex // сохранение раскладки Dashboard
 	deckRate            deckBucket
 	deckObsOverride     deckOBS     // подмена OBS в тестах
 	deckPluginsOverride deckPlugins // подмена плагинов в тестах
@@ -146,6 +149,12 @@ func New(d Deps) *Server {
 		s.redeem = wasmplugins.NewBridge(func(deliver func(id string, data any), onState func(state, detail string)) wasmplugins.Runner {
 			return d.Twitch.NewEventSub(func(r twitch.Redemption) { deliver(r.ID, r) }, onState)
 		}, d.Wasm.Publish)
+		s.automod = wasmplugins.NewBridgeFor(wasmplugins.EventAutoMod, func(deliver func(id string, data any), onState func(state, detail string)) wasmplugins.Runner {
+			return d.Twitch.NewAutoModSource(func(ev twitch.AutoModEvent) { deliver(ev.Event+"/"+ev.MessageID+"/"+ev.Status, ev) }, onState)
+		}, d.Wasm.Publish)
+		s.chanev = wasmplugins.NewBridgeFor(wasmplugins.EventTwitchEvents, func(deliver func(id string, data any), onState func(state, detail string)) wasmplugins.Runner {
+			return d.Twitch.NewChannelEventsSource(func(ev twitch.ChannelEvent) { deliver(ev.ID, ev) }, onState)
+		}, d.Wasm.Publish)
 	}
 	if d.Market != nil && d.Wasm != nil {
 		d.Market.SetWasmHost(wasmHost{d.Wasm})
@@ -171,6 +180,9 @@ func httpText(code int) string {
 func (s *Server) OverlayURL() string { return s.baseURL() + "/overlay" }
 func (s *Server) EditorURL() string  { return s.baseURL() + "/editor" }
 
+// AppURL — адрес, который открывается при запуске: Dashboard (окно управления стримом), из него в редактор ведёт ссылка.
+func (s *Server) AppURL() string { return s.baseURL() + "/" }
+
 func (s *Server) baseURL() string {
 	h := s.d.Running.Host
 	if h == "0.0.0.0" || h == "::" || h == "" {
@@ -191,6 +203,7 @@ func (s *Server) routes() {
 	s.twitchRoutes()
 	s.storageRoutes()
 	s.deckRoutes()
+	s.dashboardRoutes()
 	s.marketRoutes()
 	s.settingsRoutes()
 	s.cloudRoutes()
@@ -208,7 +221,7 @@ func (s *Server) routes() {
 
 	// 3. API и страницы
 	s.api()
-	app.Get("/", func(c fiber.Ctx) error { return c.Redirect().To("/editor") })
+	app.Get("/", s.page(web.DashboardHTML)) // окно управления стримом; редактор — /editor
 	app.Get("/editor", s.page(web.EditorHTML))
 	app.Get("/overlay", s.page(web.OverlayHTML))
 	app.Get("/dist/*", s.dist)
@@ -222,7 +235,7 @@ func (s *Server) routes() {
 // accessLog пишет в лог запросы к страницам, бандлам и /ws (с User-Agent: так видно, что это именно OBS/CEF).
 func (s *Server) accessLog(c fiber.Ctx) error {
 	p := c.Path()
-	known := p == "/overlay" || p == "/editor" || p == "/ws" || strings.HasPrefix(p, "/dist/")
+	known := p == "/" || p == "/overlay" || p == "/editor" || p == "/ws" || strings.HasPrefix(p, "/dist/")
 	err := c.Next()
 	status := c.Response().StatusCode()
 	switch {
@@ -474,6 +487,12 @@ func (s *Server) Listen() (<-chan error, error) {
 }
 
 func (s *Server) Shutdown() {
+	if s.chanev != nil {
+		s.chanev.Close()
+	}
+	if s.automod != nil {
+		s.automod.Close()
+	}
 	if s.redeem != nil {
 		s.redeem.Close()
 	}

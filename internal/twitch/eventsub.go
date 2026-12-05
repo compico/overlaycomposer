@@ -61,10 +61,23 @@ type EventSub struct {
 	grace    time.Duration // keepaliveGrace; в тестах короче
 	onRedeem func(Redemption)
 	onState  func(state, detail string)
+	subs     []subSpec                               // подписки сеанса
+	need     []string                                // права стримера, без которых сеанс не открывается
+	handle   func(typ string, event json.RawMessage) // уведомление нужного типа
 
 	mu   sync.Mutex
 	seen map[string]bool
 	ring []string
+}
+
+// subSpec — подписка сеанса. Versions — в порядке предпочтения: берётся первая, которую принял Twitch.
+type subSpec struct {
+	Type      string
+	Versions  []string
+	Moderator bool     // condition содержит moderator_user_id (стример)
+	CondKey   string   // ключ condition с id канала; по умолчанию broadcaster_user_id (у входящих рейдов — to_broadcaster_user_id)
+	Need      []string // скоупы стримера именно для этой подписки (сверх e.need)
+	Optional  bool     // нет скоупа или Twitch отказал (например, канал не аффилиат) — подписка пропускается, остальные работают
 }
 
 // NewEventSub: onRedeem вызывается для каждого нового погашения (в одной горутине, по порядку), onState — при смене состояния.
@@ -72,7 +85,20 @@ func (m *Manager) NewEventSub(onRedeem func(Redemption), onState func(state, det
 	if onState == nil {
 		onState = func(string, string) {}
 	}
-	return &EventSub{m: m, wsURL: eventSubURL, dialer: dialWS, grace: keepaliveGrace, onRedeem: onRedeem, onState: onState, seen: map[string]bool{}}
+	e := &EventSub{m: m, wsURL: eventSubURL, dialer: dialWS, grace: keepaliveGrace, onRedeem: onRedeem, onState: onState, seen: map[string]bool{},
+		subs: []subSpec{{Type: redemptionType, Versions: []string{"1"}}}, need: redemptionScopes}
+	e.handle = func(typ string, raw json.RawMessage) {
+		if typ != redemptionType {
+			return
+		}
+		r, err := parseRedemption(raw)
+		if err != nil {
+			slog.Warn("twitch eventsub: погашение не разобрано", "err", err)
+			return
+		}
+		e.onRedeem(r)
+	}
+	return e
 }
 
 // UseURL подменяет адрес EventSub (для тестов).
@@ -182,7 +208,7 @@ func (e *EventSub) Run(ctx context.Context) {
 // session — одно соединение от подключения до разрыва. reached — дошли ли до подписки (для сброса паузы).
 func (e *EventSub) session(ctx context.Context) (reached bool, err error) {
 	// До подключения проверяем аккаунт и права: нет смысла открывать сокет, который мы не сможем подписать.
-	if _, _, _, err := e.m.streamer(ctx); err != nil {
+	if _, _, _, err := e.m.streamerWith(ctx, e.need); err != nil {
 		return false, err
 	}
 	conn, err := e.dialer(ctx, e.wsURL)
@@ -252,15 +278,7 @@ func (e *EventSub) session(ctx context.Context) (reached bool, err error) {
 			old.Close()
 			conn = next
 		case "notification":
-			if env.Payload.Subscription.Type != redemptionType {
-				continue
-			}
-			r, err := parseRedemption(env.Payload.Event)
-			if err != nil {
-				slog.Warn("twitch eventsub: погашение не разобрано", "err", err)
-				continue
-			}
-			e.onRedeem(r)
+			e.handle(env.Payload.Subscription.Type, env.Payload.Event)
 		case "revocation":
 			return subscribed, fmt.Errorf("eventsub subscription revoked: %s", env.Payload.Subscription.Status)
 		case "session_keepalive":
@@ -303,11 +321,43 @@ func (e *EventSub) subscribe(ctx context.Context, sessionID string) error {
 	if acc == nil {
 		return ErrNoAccount
 	}
-	body := map[string]any{
-		"type": redemptionType, "version": "1",
-		"condition": map[string]string{"broadcaster_user_id": acc.UserID},
-		"transport": map[string]string{"method": "websocket", "session_id": sessionID},
+	var accepted int
+	var skipped error
+	for _, s := range e.subs {
+		need := append(append([]string(nil), e.need...), s.Need...)
+		key := s.CondKey
+		if key == "" {
+			key = "broadcaster_user_id"
+		}
+		cond := map[string]string{key: acc.UserID}
+		if s.Moderator {
+			cond["moderator_user_id"] = acc.UserID
+		}
+		var last error
+		for _, v := range s.Versions {
+			body := map[string]any{
+				"type": s.Type, "version": v,
+				"condition": cond,
+				"transport": map[string]string{"method": "websocket", "session_id": sessionID},
+			}
+			// 202 Accepted — тоже успех; helix принимает любой 2xx.
+			last = e.m.helixWith(ctx, need, http.MethodPost, "/helix/eventsub/subscriptions", nil, body, nil)
+			if last == nil || errors.Is(last, ErrNeedScopes) || errors.Is(last, ErrNoAccount) {
+				break
+			}
+		}
+		if last != nil {
+			if !s.Optional || errors.Is(last, ErrNoAccount) {
+				return last
+			}
+			slog.Warn("twitch eventsub: подписка недоступна, пропускаю", "type", s.Type, "err", last)
+			skipped = last
+			continue
+		}
+		accepted++
 	}
-	// 202 Accepted — тоже успех; helix принимает любой 2xx.
-	return e.m.helix(ctx, http.MethodPost, "/helix/eventsub/subscriptions", nil, body, nil)
+	if accepted == 0 && skipped != nil {
+		return skipped // ни одной подписки: сеанс бесполезен, пусть покажет причину (например, «connect it again»)
+	}
+	return nil
 }

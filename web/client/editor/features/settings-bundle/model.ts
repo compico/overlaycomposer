@@ -32,6 +32,7 @@ export const SECTIONS: SectionInfo[] = [
   { name: "layouts", title: "Layouts", copyable: true },
   { name: "sources", title: "Sources", hint: "Permissions granted to plugin widgets are not transferred." },
   { name: "deck", title: "Deck panel" },
+  { name: "dashboard", title: "Dashboard", hint: "The widget layout; plugins for its widgets come with the plugins section." },
   { name: "plugins", title: "Standalone plugins", hint: "Exact versions (lock) and, if the downloaded file matches, saved permissions." },
   { name: "plugin-settings", title: "Plugin settings", optional: true, hint: "May contain tokens and addresses — not included unless you tick it." },
   { name: "store", title: "Plugin sources (store)", hint: "Repositories added to the store; adding one means trusting its plugins." },

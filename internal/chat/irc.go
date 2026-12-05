@@ -106,26 +106,38 @@ type Emote struct {
 	End   int    `json:"end"`
 }
 
+// BadgeImage — картинка значка сообщения.
+type BadgeImage struct {
+	Set     string `json:"set"`     // subscriber, moderator, …
+	Version string `json:"version"` // у подписчика месяцы
+	Title   string `json:"title"`
+	URL     string `json:"url"`
+}
+
 // Message — сообщение чата.
 type Message struct {
-	ID            string   `json:"id"`
-	Channel       string   `json:"channel"`
-	UserID        string   `json:"userId"`
-	Login         string   `json:"login"`
-	DisplayName   string   `json:"displayName"`
-	Color         string   `json:"color"`
-	Text          string   `json:"text"`
-	Action        bool     `json:"action"` // /me
-	Badges        []string `json:"badges"` // имена значков: broadcaster, moderator, subscriber, vip, …
-	IsBroadcaster bool     `json:"isBroadcaster"`
-	IsMod         bool     `json:"isMod"`
-	IsVip         bool     `json:"isVip"`
-	IsSub         bool     `json:"isSub"`
-	FirstMsg      bool     `json:"firstMsg"`
-	Emotes        []Emote  `json:"emotes"`
-	ReplyTo       string   `json:"replyTo,omitempty"` // id сообщения, на которое это ответ
-	Timestamp     int64    `json:"timestamp"`         // мс
-	FromBot       bool     `json:"fromBot"`           // написано подключённым аккаунтом бота (чтобы не реагировать на себя)
+	ID            string       `json:"id"`
+	Channel       string       `json:"channel"`
+	UserID        string       `json:"userId"`
+	Login         string       `json:"login"`
+	DisplayName   string       `json:"displayName"`
+	Color         string       `json:"color"`
+	Text          string       `json:"text"`
+	Action        bool         `json:"action"` // /me
+	Badges        []string     `json:"badges"` // имена значков: broadcaster, moderator, subscriber, vip, …
+	IsBroadcaster bool         `json:"isBroadcaster"`
+	IsMod         bool         `json:"isMod"`
+	IsVip         bool         `json:"isVip"`
+	IsSub         bool         `json:"isSub"`
+	FirstMsg      bool         `json:"firstMsg"`
+	Emotes        []Emote      `json:"emotes"`
+	Parts         []Part       `json:"parts"`                 // текст, нарезанный на обычные куски и смайлы (Twitch, 7TV, BTTV, FFZ) со ссылками на картинки
+	BadgeImages   []BadgeImage `json:"badgeImages,omitempty"` // картинки значков из Helix, в порядке тега badges; пока наборы не загружены, пусто
+	Notice        *Notice      `json:"notice,omitempty"`      // только у события notice: служебное сообщение (подписка, рейд, серия просмотров)
+	RoomID        string       `json:"-"`                     // id канала Twitch (тег room-id): по нему выбираются смайлы канала
+	ReplyTo       string       `json:"replyTo,omitempty"`     // id сообщения, на которое это ответ
+	Timestamp     int64        `json:"timestamp"`             // мс
+	FromBot       bool         `json:"fromBot"`               // написано подключённым аккаунтом бота (чтобы не реагировать на себя)
 }
 
 func parseEmotes(s string) []Emote {
@@ -164,7 +176,7 @@ func messageFrom(l ircLine) (Message, bool) {
 		ID: t["id"], Channel: strings.ToLower(l.Params[0][1:]), UserID: t["user-id"],
 		Login: login(l.Prefix), DisplayName: t["display-name"], Color: t["color"],
 		Text: l.Params[1], Badges: []string{}, FirstMsg: t["first-msg"] == "1", ReplyTo: t["reply-parent-msg-id"],
-		Emotes: parseEmotes(t["emotes"]),
+		Emotes: parseEmotes(t["emotes"]), RoomID: t["room-id"],
 	}
 	if m.DisplayName == "" {
 		m.DisplayName = m.Login
@@ -176,6 +188,7 @@ func messageFrom(l ircLine) (Message, bool) {
 		m.Action = true
 		m.Text = strings.TrimSuffix(strings.TrimPrefix(m.Text, "\x01ACTION "), "\x01")
 	}
+	m.Parts = buildParts(m.Text, m.Emotes)
 	for _, b := range strings.Split(t["badges"], ",") {
 		name, _, _ := strings.Cut(b, "/")
 		if name == "" {

@@ -86,9 +86,9 @@ func run() int {
 
 	// Быстрая проверка «уже запущено»: если порт занят нашим приложением — просто открываем редактор.
 	if ours(cfgStore.Get().Host, cfgStore.Get().Port) {
-		slog.Info("приложение уже запущено — открываю редактор")
+		slog.Info("приложение уже запущено — открываю Dashboard")
 		if !*autostart {
-			_ = platform.OpenTarget(editorURL(cfgStore.Get()))
+			_ = platform.OpenTarget(appURL(cfgStore.Get()))
 		}
 		return 0
 	}
@@ -175,7 +175,7 @@ func run() int {
 
 	pluginReg := plugins.New(plugins.Builtin(), os.DirFS(p.PluginsDir))
 	mk, err := market.New(market.Config{
-		File: filepath.Join(p.DataDir, "market.json"), Dir: p.PluginsDir, Reg: pluginReg, Builtin: pluginReg.IsBuiltin, Box: box,
+		File: filepath.Join(p.DataDir, "market.json"), Dir: p.PluginsDir, Reg: pluginReg, Builtin: pluginReg.IsBuiltin, Box: box, HostAPI: wasmplugins.APIVersion,
 	})
 	if err != nil {
 		slog.Error("магазин плагинов", "err", err)
@@ -291,7 +291,7 @@ func run() int {
 			cfg.Host, cfg.Port, err, p.ConfigFile))
 		return 1
 	}
-	slog.Info("сервер запущен", "editor", srv.EditorURL(), "overlay", srv.OverlayURL())
+	slog.Info("сервер запущен", "app", srv.AppURL(), "editor", srv.EditorURL(), "overlay", srv.OverlayURL())
 	if cfg.Host != "127.0.0.1" && cfg.Host != "localhost" {
 		slog.Warn("сервер доступен не только с этого компьютера, а авторизации в MVP нет")
 	}
@@ -316,11 +316,13 @@ func run() int {
 		shutdown()
 	}()
 
-	openEditor := func() {
-		if err := platform.OpenTarget(srv.EditorURL()); err != nil {
+	open := func(url string) {
+		if err := platform.OpenTarget(url); err != nil {
 			slog.Warn("не удалось открыть браузер", "err", err)
 		}
 	}
+	openDashboard := func() { open(srv.AppURL()) }
+	openEditor := func() { open(srv.EditorURL()) }
 	first := !*autostart && !*noOpen
 
 	// Запрос версии — в самом конце запуска, когда всё остальное уже поднялось (при падении раньше его не будет),
@@ -393,16 +395,17 @@ func run() int {
 
 	if *noTray {
 		if first {
-			openEditor()
+			openDashboard()
 		}
 		<-quit
 	} else {
 		tr = tray.New(tray.Handlers{
-			Title:        paths.AppTitle,
-			Tooltip:      paths.AppTitle + " — " + srv.EditorURL(),
-			Autostart:    platform.Autostart(),
-			OnOpenEditor: openEditor,
-			OnOpenData:   func() { _ = platform.OpenTarget(p.DataDir) },
+			Title:           paths.AppTitle,
+			Tooltip:         paths.AppTitle + " — " + srv.AppURL(),
+			OnOpenDashboard: openDashboard,
+			Autostart:       platform.Autostart(),
+			OnOpenEditor:    openEditor,
+			OnOpenData:      func() { _ = platform.OpenTarget(p.DataDir) },
 			OnToggleAutostart: func() {
 				if cur := platform.Autostart(); cur != nil {
 					if err := platform.SetAutostart(!*cur); err != nil {
@@ -423,7 +426,7 @@ func run() int {
 		})
 		tr.Run(func() {
 			if first {
-				openEditor()
+				openDashboard()
 			}
 		}) // блокирует до tr.Stop()
 	}
@@ -465,8 +468,9 @@ func browseHost(host string) string {
 	return host
 }
 
-func editorURL(cfg config.Config) string {
-	return "http://" + net.JoinHostPort(browseHost(cfg.Host), strconv.Itoa(cfg.Port)) + "/editor"
+// appURL — адрес Dashboard, главной страницы приложения (редактор — /editor).
+func appURL(cfg config.Config) string {
+	return "http://" + net.JoinHostPort(browseHost(cfg.Host), strconv.Itoa(cfg.Port)) + "/"
 }
 
 // ours — на адресе уже отвечает наше приложение (GET /api/app возвращает configFile).
@@ -527,9 +531,55 @@ func openWasmPlugins(p paths.Paths, kvSvc *kv.Service, tw *twitch.Manager, chatS
 	return wasmplugins.NewManager(context.Background(), wasmplugins.Options{
 		Engine: eng, Dirs: dirs, State: state,
 		Services: wasmplugins.Services{Storage: wasmplugins.KVStorage{S: kvSvc}, Redeem: tw.UpdateRedemption, Log: slog.Default(), Events: bus,
-			Say: func(ctx context.Context, text, replyTo string) error {
-				return chatSvc.Say(ctx, chat.SayRequest{Text: text, As: twitch.RoleBot, ReplyTo: replyTo})
+			Channel: channelAPI{tw},
+			Moderate: func(ctx context.Context, a wasmplugins.ModerateAction) error {
+				switch a.Op {
+				case "delete":
+					return tw.DeleteChatMessage(ctx, a.MessageID)
+				case "timeout":
+					return tw.Ban(ctx, a.UserID, a.Seconds, a.Reason)
+				case "ban":
+					return tw.Ban(ctx, a.UserID, 0, a.Reason)
+				case "automod.allow", "automod.deny":
+					return tw.ResolveHeld(ctx, a.MessageID, a.UserID, a.Op == "automod.allow")
+				}
+				return fmt.Errorf("unknown moderation action %q", a.Op)
+			},
+			Say: func(ctx context.Context, text, replyTo string, asStreamer bool) error {
+				as := twitch.RoleBot
+				if asStreamer {
+					as = twitch.RoleStreamer
+				}
+				return chatSvc.Say(ctx, chat.SayRequest{Text: text, As: as, ReplyTo: replyTo})
 			}},
 		Reserved: func(id string) bool { _, ok := reg.Get(id); return ok },
 	}), dirs
+}
+
+// channelAPI — Twitch-менеджер в виде wasmplugins.ChannelAPI (типы категорий разные пакеты, поэтому копируем).
+type channelAPI struct{ tw *twitch.Manager }
+
+func (c channelAPI) Info(ctx context.Context) (wasmplugins.ChannelInfo, error) {
+	i, err := c.tw.ChannelInfo(ctx)
+	return wasmplugins.ChannelInfo(i), err
+}
+
+func (c channelAPI) Update(ctx context.Context, title, gameID *string) error {
+	return c.tw.UpdateChannel(ctx, title, gameID)
+}
+
+func (c channelAPI) Search(ctx context.Context, query string, first int) ([]wasmplugins.Category, error) {
+	return convCategories(c.tw.SearchCategories(ctx, query, first))
+}
+
+func (c channelAPI) Top(ctx context.Context) ([]wasmplugins.Category, error) {
+	return convCategories(c.tw.TopCategories(ctx))
+}
+
+func convCategories(in []twitch.Category, err error) ([]wasmplugins.Category, error) {
+	out := make([]wasmplugins.Category, len(in))
+	for i, c := range in {
+		out[i] = wasmplugins.Category(c)
+	}
+	return out, err
 }
