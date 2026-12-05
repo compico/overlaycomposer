@@ -73,7 +73,7 @@ const (
 const (
 	EventRedemption   = "twitch.redemption"
 	EventChatCommand  = "chat.command"
-	EventChatMessage  = "chat.message"  // message | delete | clear | status; нужно разрешение chat.read
+	EventChatMessage  = "chat.message"  // message | notice | delete | clear | status; нужно разрешение chat.read
 	EventTwitchEvents = "twitch.events" // фоллоу, подписка, подарок, продление, биты, рейд; нужно разрешение twitch.events
 	EventAutoMod      = "chat.automod"  // hold | update: сообщение задержано AutoMod / по нему принято решение; нужно разрешение chat.automod
 	EventTimer        = "timer"

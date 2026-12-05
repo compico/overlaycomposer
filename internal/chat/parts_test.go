@@ -109,3 +109,12 @@ func TestMessageFromRoomID(t *testing.T) {
 		t.Fatalf("%v %+v", ok, m)
 	}
 }
+
+func TestServiceWithBadgesNilSafe(t *testing.T) {
+	s := &Service{}
+	m := Message{RoomID: "42"}
+	s.withBadges(&m, "subscriber/12")
+	if m.BadgeImages != nil {
+		t.Fatal("без резолвера значков нет")
+	}
+}
