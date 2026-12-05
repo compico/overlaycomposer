@@ -101,7 +101,7 @@ func (m *Manager) helixWith(ctx context.Context, need []string, method, path str
 	if q == nil {
 		q = url.Values{}
 	}
-	if q.Get("broadcaster_id") == "" && !strings.HasPrefix(path, "/helix/eventsub/") && !strings.HasPrefix(path, "/helix/search/") && !strings.HasPrefix(path, "/helix/games/") && path != automodMessagePath {
+	if q.Get("broadcaster_id") == "" && !strings.HasPrefix(path, "/helix/eventsub/") && !strings.HasPrefix(path, "/helix/search/") && !strings.HasPrefix(path, "/helix/games/") && path != automodMessagePath && path != globalBadgesPath {
 		q.Set("broadcaster_id", userID)
 	}
 	if strings.HasPrefix(path, "/helix/moderation/") && path != automodMessagePath && q.Get("moderator_id") == "" {

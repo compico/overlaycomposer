@@ -585,3 +585,17 @@ func TestChatPartThirdPartyFields(t *testing.T) {
 		t.Fatalf("%+v", ev.Message.Parts)
 	}
 }
+
+func TestChatNoticeAndBadgeFields(t *testing.T) {
+	var ev ChatEvent
+	raw := `{"event":"notice","message":{"login":"v","text":"hi","badgeImages":[{"set":"subscriber","version":"12","title":"12-Month Subscriber","url":"https://static-cdn.jtvnw.net/badges/v1/a/3"}],` +
+		`"notice":{"kind":"watchstreak","text":"V watched 3 consecutive streams","streak":3}}}`
+	if err := json.Unmarshal([]byte(raw), &ev); err != nil {
+		t.Fatal(err)
+	}
+	m := ev.Message
+	if ev.Event != "notice" || m.Notice == nil || m.Notice.Kind != NoticeWatchStreak || m.Notice.Streak != 3 ||
+		len(m.BadgeImages) != 1 || m.BadgeImages[0].Set != "subscriber" || m.BadgeImages[0].Version != "12" {
+		t.Fatalf("%+v %+v", ev, m)
+	}
+}

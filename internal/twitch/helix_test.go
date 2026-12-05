@@ -58,6 +58,10 @@ func newHelixFake(t *testing.T) *helixFake {
 			_, _ = w.Write([]byte(`{"data":[{"broadcaster_id":"42","title":"Speedrun","game_id":"490","game_name":"Dark Souls III"}]}`))
 		case r.Method == "PATCH" && r.URL.Path == "/helix/channels":
 			w.WriteHeader(204)
+		case r.Method == "GET" && r.URL.Path == "/helix/chat/badges/global":
+			_, _ = w.Write([]byte(`{"data":[{"set_id":"moderator","versions":[{"id":"1","image_url_1x":"https://static-cdn.jtvnw.net/badges/v1/m/1","image_url_2x":"https://static-cdn.jtvnw.net/badges/v1/m/2","image_url_4x":"https://static-cdn.jtvnw.net/badges/v1/m/3","title":"Moderator"}]}]}`))
+		case r.Method == "GET" && r.URL.Path == "/helix/chat/badges":
+			_, _ = w.Write([]byte(`{"data":[{"set_id":"subscriber","versions":[{"id":"12","image_url_1x":"https://static-cdn.jtvnw.net/badges/v1/s/1","image_url_2x":"https://static-cdn.jtvnw.net/badges/v1/s/2","title":"12-Month Subscriber"}]}]}`))
 		case r.Method == "GET" && r.URL.Path == "/helix/search/categories":
 			_, _ = w.Write([]byte(`{"data":[{"id":"490","name":"Dark Souls III","box_art_url":"https://static-cdn.jtvnw.net/ttv-boxart/490-52x72.jpg"},{"id":"491","name":"Dark Souls Remastered","box_art_url":"https://evil.example/a.jpg"}]}`))
 		case r.Method == "GET" && r.URL.Path == "/helix/games/top":
@@ -376,5 +380,24 @@ func TestBoxArtURL(t *testing.T) {
 		if got := boxArtURL(in); got != want {
 			t.Errorf("%q: %q, ожидалось %q", in, got, want)
 		}
+	}
+}
+
+func TestChatBadges(t *testing.T) {
+	m, f, _ := newRewardsManager(t) // права не нужны
+	g, err := m.ChatBadges(context.Background(), "")
+	if err != nil || len(g) != 1 || g[0].ID != "moderator" || g[0].Versions[0].ImageURL != "https://static-cdn.jtvnw.net/badges/v1/m/3" || g[0].Versions[0].Title != "Moderator" {
+		t.Fatalf("%v %+v", err, g)
+	}
+	if c := f.last(); c.Path != "/helix/chat/badges/global" || c.Query != "" || c.Auth != "Bearer tok" {
+		t.Fatalf("global: %+v", c)
+	}
+	// у значка канала нет 4x: берётся самая крупная из оставшихся
+	c, err := m.ChatBadges(context.Background(), "77")
+	if err != nil || len(c) != 1 || c[0].Versions[0].ID != "12" || c[0].Versions[0].ImageURL != "https://static-cdn.jtvnw.net/badges/v1/s/2" {
+		t.Fatalf("%v %+v", err, c)
+	}
+	if call := f.last(); call.Path != "/helix/chat/badges" || call.Query != "broadcaster_id=77" {
+		t.Fatalf("channel: %+v", call)
 	}
 }

@@ -235,6 +235,36 @@ type ChatPart struct {
 	ZeroWidth bool   `json:"zeroWidth,omitempty"` // смайл рисуется поверх предыдущего (7TV и BTTV «нулевой ширины»); выводите его так же
 }
 
+// Виды ChatNotice.Kind.
+const (
+	NoticeSub            = "sub"
+	NoticeResub          = "resub"
+	NoticeSubGift        = "subgift"
+	NoticeSubMysteryGift = "submysterygift"
+	NoticeRaid           = "raid"
+	NoticeWatchStreak    = "watchstreak"
+)
+
+// ChatNotice — служебное сообщение чата Twitch (событие notice): подписка, продление, подарок подписки, раздача подписок,
+// входящий рейд или серия просмотров (watch streak). Текст зрителя, если он его приложил, лежит в ChatMessage.Text и Parts.
+type ChatNotice struct {
+	Kind      string `json:"kind"`
+	Text      string `json:"text"`                // готовый текст Twitch («X watched 3 consecutive streams»); недоверенный
+	Tier      string `json:"tier,omitempty"`      // 1, 2, 3 или prime
+	Months    int    `json:"months,omitempty"`    // sub, resub, subgift: месяцев всего
+	Streak    int    `json:"streak,omitempty"`    // resub: месяцев подряд, если зритель открыл; watchstreak: стримов подряд
+	Count     int    `json:"count,omitempty"`     // submysterygift: сколько подарено; raid: сколько зрителей
+	Recipient string `json:"recipient,omitempty"` // subgift: кому подарили
+}
+
+// ChatBadge — картинка значка сообщения (подписчик, модератор, VIP, биты…), Title — подпись («12-Month Subscriber»).
+type ChatBadge struct {
+	Set     string `json:"set"`     // subscriber, moderator, …
+	Version string `json:"version"` // у подписчика месяцы
+	Title   string `json:"title"`
+	URL     string `json:"url"`
+}
+
 // ChatMessage — сообщение чата. Текст, ники и всё остальное — данные зрителей: им нельзя доверять.
 type ChatMessage struct {
 	ID            string      `json:"id"`
@@ -252,13 +282,16 @@ type ChatMessage struct {
 	IsSub         bool        `json:"isSub"`
 	FirstMsg      bool        `json:"firstMsg"`
 	Emotes        []ChatEmote `json:"emotes"`
-	Parts         []ChatPart  `json:"parts"`             // Text, нарезанный на обычные куски и смайлы со ссылками: выводите его вместо ручной нарезки по Emotes
-	ReplyTo       string      `json:"replyTo,omitempty"` // id сообщения, на которое это ответ
-	Timestamp     int64       `json:"timestamp"`         // мс
-	FromBot       bool        `json:"fromBot"`           // написано аккаунтом бота OC
+	Parts         []ChatPart  `json:"parts"`                 // Text, нарезанный на обычные куски и смайлы со ссылками: выводите его вместо ручной нарезки по Emotes
+	ReplyTo       string      `json:"replyTo,omitempty"`     // id сообщения, на которое это ответ
+	BadgeImages   []ChatBadge `json:"badgeImages,omitempty"` // картинки значков в порядке Badges; наборы Twitch подгружаются в фоне, сразу после запуска список может быть пуст
+	Notice        *ChatNotice `json:"notice,omitempty"`      // только у события notice
+	Timestamp     int64       `json:"timestamp"`             // мс
+	FromBot       bool        `json:"fromBot"`               // написано аккаунтом бота OC
 }
 
-// ChatEvent — событие чата для плагина с PermChatRead: Event — message (Message), delete (TargetID — удалённое сообщение
+// ChatEvent — событие чата для плагина с PermChatRead: Event — message (Message), notice (Message с Notice: подписка, рейд, серия
+// просмотров; старые плагины, не знающие его, просто пропускают), delete (TargetID — удалённое сообщение
 // или Login — все сообщения пользователя), clear (чат очищен целиком или Login — у пользователя) или status (Connected, Error).
 type ChatEvent struct {
 	Event     string       `json:"event"`
