@@ -179,6 +179,7 @@ func httpText(code int) string {
 // OverlayURL — адрес для OBS Browser Source (0.0.0.0 / :: показываем как 127.0.0.1).
 func (s *Server) OverlayURL() string { return s.baseURL() + "/overlay" }
 func (s *Server) EditorURL() string  { return s.baseURL() + "/editor" }
+func (s *Server) LogsURL() string    { return s.baseURL() + "/logs" }
 
 // AppURL — адрес, который открывается при запуске: Dashboard (окно управления стримом), из него в редактор ведёт ссылка.
 func (s *Server) AppURL() string { return s.baseURL() + "/" }
@@ -223,6 +224,7 @@ func (s *Server) routes() {
 	s.api()
 	app.Get("/", s.page(web.DashboardHTML)) // окно управления стримом; редактор — /editor
 	app.Get("/editor", s.page(web.EditorHTML))
+	s.logsRoutes() // /logs и /api/logs/ws: журнал вживую, только с этого компьютера
 	app.Get("/overlay", s.page(web.OverlayHTML))
 	app.Get("/dist/*", s.dist)
 	app.Get("/plugin-sdk/:name", s.pluginSDK)

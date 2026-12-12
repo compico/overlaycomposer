@@ -85,9 +85,9 @@ func Init(path string, echo bool) error {
 		return err
 	}
 	current = f
-	var w io.Writer = f
+	var w io.Writer = io.MultiWriter(f, Hub) // файл и страница /logs
 	if echo {
-		w = io.MultiWriter(f, os.Stderr)
+		w = io.MultiWriter(f, os.Stderr, Hub)
 	}
 	h := slog.NewTextHandler(w, &slog.HandlerOptions{Level: slog.LevelDebug})
 	slog.SetDefault(slog.New(h))
