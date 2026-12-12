@@ -14,6 +14,7 @@ const bridgeSeen = 256
 // Bridge держит источник событий включённым, пока есть плагин, готовый их принимать, и выключает, когда такого нет:
 // без подписчика соединение с Twitch не нужно. Повторные доставки одного id (после переподключения) отсекаются.
 type Bridge struct {
+	typ       string // тип события, которое источник отдаёт плагинам
 	newRunner func(deliver func(id string, data any), onState func(state, detail string)) Runner
 	publish   func(typ string, data any) int
 
@@ -27,7 +28,12 @@ type Bridge struct {
 }
 
 func NewBridge(newRunner func(deliver func(id string, data any), onState func(state, detail string)) Runner, publish func(typ string, data any) int) *Bridge {
-	return &Bridge{newRunner: newRunner, publish: publish, state: "off", seen: map[string]bool{}}
+	return NewBridgeFor(EventRedemption, newRunner, publish)
+}
+
+// NewBridgeFor — мост для источника событий другого типа (например, EventAutoMod).
+func NewBridgeFor(typ string, newRunner func(deliver func(id string, data any), onState func(state, detail string)) Runner, publish func(typ string, data any) int) *Bridge {
+	return &Bridge{typ: typ, newRunner: newRunner, publish: publish, state: "off", seen: map[string]bool{}}
 }
 
 // State — состояние источника для индикатора: "off", когда он не нужен или остановлен.
@@ -61,8 +67,8 @@ func (b *Bridge) deliver(id string, data any) {
 	if dup {
 		return
 	}
-	if n := b.publish(EventRedemption, data); n == 0 {
-		slog.Warn("twitch: погашение никому не доставлено (нет подписанного плагина с разрешением)", "id", id)
+	if n := b.publish(b.typ, data); n == 0 {
+		slog.Warn("twitch: событие никому не доставлено (нет подписанного плагина с разрешением)", "type", b.typ, "id", id)
 	}
 }
 

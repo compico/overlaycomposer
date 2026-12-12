@@ -372,6 +372,7 @@ func TestInjectionSPAFlag(t *testing.T) {
 		want                   bool
 	}{
 		{"known site, auto", "memealerts", "https://memealerts.com", model.RouterAuto, true},
+		{"donationalerts, auto", "da", "https://www.donationalerts.com", model.RouterAuto, true},
 		{"other site, auto", "e", "https://www.example.com", model.RouterAuto, false},
 		{"other site, forced on", "e", "https://www.example.com", model.RouterOn, true},
 		{"known site, forced off", "memealerts", "https://memealerts.com", model.RouterOff, false},

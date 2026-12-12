@@ -7,10 +7,16 @@ import (
 	"io/fs"
 )
 
-//go:embed client/editor/index.html client/runtime/index.html sdk/oc.d.ts all:dist
+//go:embed client/editor/index.html client/runtime/index.html client/dashboard/index.html client/logs/index.html sdk/oc.d.ts all:dist
 var files embed.FS
 
 func read(name string) ([]byte, error) { return files.ReadFile(name) }
+
+// DashboardHTML — окно управления стримом по /.
+func DashboardHTML() ([]byte, error) { return read("client/dashboard/index.html") }
+
+// LogsHTML — страница журнала вживую (/logs).
+func LogsHTML() ([]byte, error) { return read("client/logs/index.html") }
 
 func EditorHTML() ([]byte, error) { return read("client/editor/index.html") }
 

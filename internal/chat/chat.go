@@ -19,6 +19,8 @@ import (
 
 	"github.com/fasthttp/websocket"
 
+	"github.com/compico/overlaycomposer/internal/badges"
+	"github.com/compico/overlaycomposer/internal/emotes"
 	"github.com/compico/overlaycomposer/internal/twitch"
 )
 
@@ -54,6 +56,11 @@ type Conn interface {
 type Dialer func(ctx context.Context) (Conn, error)
 
 // Twitch — то, что нужно от менеджера аккаунтов.
+// badgeAPI — необязательная возможность Twitch: картинки значков из Helix (twitch.Manager её умеет).
+type badgeAPI interface {
+	ChatBadges(ctx context.Context, broadcasterID string) ([]twitch.BadgeSet, error)
+}
+
 type Twitch interface {
 	Token(ctx context.Context, role string) (token, login string, err error)
 	Accounts() ([]twitch.Account, error)
@@ -61,7 +68,7 @@ type Twitch interface {
 
 // Event — то, что получает подписчик.
 type Event struct {
-	Name      string   `json:"event"` // message | delete | clear | status
+	Name      string   `json:"event"` // message | notice | delete | clear | status
 	Channel   string   `json:"channel,omitempty"`
 	Message   *Message `json:"message,omitempty"`
 	TargetID  string   `json:"targetId,omitempty"` // delete: id удалённого сообщения
@@ -106,12 +113,38 @@ type Service struct {
 	lastError string
 	botUserID string // кэш для FromBot
 
+	emotes      splitter // смайлы 7TV/BTTV/FFZ; nil — выключены (в тестах)
+	closeEmotes func()
+	badges      *badges.Resolver // картинки значков; nil — выключены (в тестах)
+
 	wmu     sync.Mutex // сериализует открытие writer-ов и учёт лимитов
 	writers map[string]*writer
 	recent  map[string]time.Time // ключ дедупа ответов
 }
 
-func New(tw Twitch) *Service { return newService(tw, dialTwitch) }
+func New(tw Twitch) *Service {
+	s := newService(tw, dialTwitch)
+	r := emotes.New(emotes.HTTPGetter(&http.Client{Timeout: 10 * time.Second}))
+	s.emotes, s.closeEmotes = r, r.Close
+	if api, ok := tw.(badgeAPI); ok {
+		s.badges = badges.New(func(ctx context.Context, roomID string) ([]badges.Set, error) {
+			sets, err := api.ChatBadges(ctx, roomID)
+			if err != nil {
+				return nil, err
+			}
+			out := make([]badges.Set, 0, len(sets))
+			for _, st := range sets {
+				bs := badges.Set{ID: st.ID}
+				for _, v := range st.Versions {
+					bs.Versions = append(bs.Versions, badges.Version{ID: v.ID, Title: v.Title, URL: v.ImageURL})
+				}
+				out = append(out, bs)
+			}
+			return out, nil
+		})
+	}
+	return s
+}
 
 // NewWithDialer — как New, но с подменой соединения (для тестов).
 func NewWithDialer(tw Twitch, dial Dialer) *Service { return newService(tw, dial) }
@@ -127,6 +160,12 @@ func newService(tw Twitch, dial Dialer) *Service {
 // Close останавливает все соединения.
 func (s *Service) Close() {
 	s.cancel()
+	if s.closeEmotes != nil {
+		s.closeEmotes()
+	}
+	if s.badges != nil {
+		s.badges.Close()
+	}
 	s.mu.Lock()
 	if s.rd != nil {
 		_ = s.rd.close()
@@ -376,7 +415,21 @@ func (s *Service) onReaderLine(c *client, l ircLine) error {
 			return nil
 		}
 		m.FromBot = s.isBot(m.UserID)
+		if s.emotes != nil {
+			m.Parts = withThirdParty(s.emotes, m.RoomID, m.Parts)
+		}
+		s.withBadges(&m, l.Tags["badges"])
 		s.emit(m.Channel, Event{Name: "message", Channel: m.Channel, Message: &m})
+	case "USERNOTICE":
+		m, ok := noticeFrom(l)
+		if !ok {
+			return nil
+		}
+		if s.emotes != nil {
+			m.Parts = withThirdParty(s.emotes, m.RoomID, m.Parts)
+		}
+		s.withBadges(&m, l.Tags["badges"])
+		s.emit(m.Channel, Event{Name: "notice", Channel: m.Channel, Message: &m})
 	case "CLEARMSG":
 		if len(l.Params) > 0 && strings.HasPrefix(l.Params[0], "#") {
 			ch := strings.ToLower(l.Params[0][1:])
@@ -687,4 +740,14 @@ func dialTwitch(ctx context.Context) (Conn, error) {
 		return nil, err
 	}
 	return wsConn{c}, nil
+}
+
+// withBadges добавляет сообщению картинки значков, если наборы уже загружены.
+func (s *Service) withBadges(m *Message, tag string) {
+	if s.badges == nil {
+		return
+	}
+	for _, b := range s.badges.Resolve(m.RoomID, tag) {
+		m.BadgeImages = append(m.BadgeImages, BadgeImage{Set: b.Set, Version: b.Version, Title: b.Title, URL: b.URL})
+	}
 }

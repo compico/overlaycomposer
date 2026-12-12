@@ -470,7 +470,13 @@ func TestChatSendNeedsPermissionAndIsLimited(t *testing.T) {
 	meta.Permissions = []string{PermChat}
 	mod := &fakeModule{meta: meta, handler: func(*fakeInst, string, []byte) ([]byte, error) { return nil, nil }}
 	sent := make(chan string, 10)
-	svc := Services{Say: func(_ context.Context, text, replyTo string) error { sent <- text + "|" + replyTo; return nil }}
+	svc := Services{Say: func(_ context.Context, text, replyTo string, asStreamer bool) error {
+		if asStreamer {
+			text += "@streamer"
+		}
+		sent <- text + "|" + replyTo
+		return nil
+	}}
 
 	denied := newTestPlugin(t, mod, svc)
 	var m map[string]any
@@ -480,16 +486,46 @@ func TestChatSendNeedsPermissionAndIsLimited(t *testing.T) {
 	}
 
 	p := newTestPlugin(t, &fakeModule{meta: meta, handler: mod.handler}, svc, PermChat)
-	if out := p.hostCall(context.Background(), "chat.send", []byte(`{"text":"  привет  ","channel":"evil","as":"streamer"}`)); string(out) != "{}" {
+	if out := p.hostCall(context.Background(), "chat.send", []byte(`{"text":"  привет  ","channel":"evil"}`)); string(out) != "{}" {
 		t.Fatalf("out=%s", out)
 	}
 	select {
 	case got := <-sent:
-		if got != "привет|" { // канал и аккаунт плагин выбрать не может: хост их не читает
+		if got != "привет|" { // канал плагин выбрать не может: хост его не читает; без as — бот
 			t.Fatalf("got %q", got)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("сообщение не отправлено")
+	}
+	// от имени стримера нужно своё право: chat.send его не заменяет, а чужое значение as отклоняется
+	m = nil
+	_ = json.Unmarshal(p.hostCall(context.Background(), "chat.send", []byte(`{"text":"я","as":"streamer"}`)), &m)
+	if m["error"] == nil || len(sent) != 0 {
+		t.Fatalf("без chat.sendAsStreamer писать от стримера нельзя: %v", m)
+	}
+	m = nil
+	_ = json.Unmarshal(p.hostCall(context.Background(), "chat.send", []byte(`{"text":"я","as":"bot"}`)), &m)
+	if m["error"] == nil || len(sent) != 0 {
+		t.Fatalf("неизвестное as отклоняется: %v", m)
+	}
+	metaAs := meta // право учитывается, только если плагин его запросил в мете
+	metaAs.Permissions = []string{PermChatAsStreamer}
+	ps := newTestPlugin(t, &fakeModule{meta: metaAs, handler: mod.handler}, svc, PermChatAsStreamer)
+	if out := ps.hostCall(context.Background(), "chat.send", []byte(`{"text":"я","as":"streamer"}`)); string(out) != "{}" {
+		t.Fatalf("out=%s", out)
+	}
+	select {
+	case got := <-sent:
+		if got != "я@streamer|" {
+			t.Fatalf("got %q", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("сообщение от стримера не отправлено")
+	}
+	m = nil
+	_ = json.Unmarshal(ps.hostCall(context.Background(), "chat.send", []byte(`{"text":"бот"}`)), &m)
+	if m["error"] == nil {
+		t.Fatalf("право chat.sendAsStreamer не даёт писать от бота: %v", m)
 	}
 	// ответ реплаем: id сообщения передаётся хосту, мусор вместо id отклоняется
 	if out := p.hostCall(context.Background(), "chat.send", []byte(`{"text":"ответ","replyTo":"abc-123"}`)); string(out) != "{}" {
@@ -539,8 +575,373 @@ func TestChatSendUnavailableWithoutService(t *testing.T) {
 	}
 }
 
+func TestChatModerate(t *testing.T) {
+	meta := baseMeta("mod")
+	meta.Permissions = []string{PermChatModerate}
+	mod := &fakeModule{meta: meta, handler: func(*fakeInst, string, []byte) ([]byte, error) { return nil, nil }}
+	var got []ModerateAction
+	svc := Services{Moderate: func(_ context.Context, a ModerateAction) error { got = append(got, a); return nil }}
+	call := func(p *Plugin, op, arg string) map[string]any {
+		var m map[string]any
+		_ = json.Unmarshal(p.hostCall(context.Background(), op, []byte(arg)), &m)
+		return m
+	}
+
+	// без выданного права ничего не выполняется
+	denied := newTestPlugin(t, mod, svc)
+	if m := call(denied, "chat.ban", `{"userId":"1"}`); m["error"] == nil || len(got) != 0 {
+		t.Fatalf("без права бан не проходит: %v", m)
+	}
+
+	p := newTestPlugin(t, &fakeModule{meta: meta, handler: mod.handler}, svc, PermChatModerate)
+	if m := call(p, "chat.delete", `{"messageId":"abc-123","channel":"evil"}`); m["error"] != nil {
+		t.Fatalf("delete: %v", m)
+	}
+	if m := call(p, "chat.timeout", `{"userId":"42","seconds":600,"reason":"spam"}`); m["error"] != nil {
+		t.Fatalf("timeout: %v", m)
+	}
+	if m := call(p, "chat.ban", `{"userId":"42"}`); m["error"] != nil {
+		t.Fatalf("ban: %v", m)
+	}
+	want := []ModerateAction{{Op: "delete", MessageID: "abc-123"}, {Op: "timeout", UserID: "42", Seconds: 600, Reason: "spam"}, {Op: "ban", UserID: "42"}}
+	if len(got) != 3 || got[0] != want[0] || got[1] != want[1] || got[2] != want[2] {
+		t.Fatalf("got %+v", got)
+	}
+
+	// неверные аргументы не доходят до хоста (и не тратят лимит: проверка идёт до лимитера)
+	got = nil
+	for op, args := range map[string][]string{
+		"chat.delete":  {`{}`, `{"messageId":"a b"}`, `{"messageId":"` + strings.Repeat("a", 65) + `"}`},
+		"chat.timeout": {`{"userId":"1"}`, `{"userId":"1","seconds":0}`, `{"userId":"1","seconds":1209601}`, `{"userId":"x y","seconds":60}`, `{"userId":"1","seconds":60,"reason":"` + strings.Repeat("я", 501) + `"}`},
+		"chat.ban":     {`{}`, `{"userId":"../1"}`, `nope`},
+	} {
+		for _, a := range args {
+			if m := call(p, op, a); m["error"] == nil {
+				t.Fatalf("%s %.30s должно отклоняться", op, a)
+			}
+		}
+	}
+	if len(got) != 0 {
+		t.Fatalf("неверные запросы дошли до хоста: %+v", got)
+	}
+}
+
+type fakeChannel struct {
+	info    ChannelInfo
+	updates []string
+	queries []string
+	fail    error
+}
+
+func (f *fakeChannel) Info(context.Context) (ChannelInfo, error) { return f.info, f.fail }
+func (f *fakeChannel) Update(_ context.Context, title, gameID *string) error {
+	t, g := "-", "-"
+	if title != nil {
+		t = *title
+	}
+	if gameID != nil {
+		g = *gameID
+	}
+	f.updates = append(f.updates, t+"|"+g)
+	return f.fail
+}
+func (f *fakeChannel) Search(_ context.Context, q string, first int) ([]Category, error) {
+	f.queries = append(f.queries, q)
+	if f.fail != nil {
+		return nil, f.fail
+	}
+	if q == "none" {
+		return nil, nil
+	}
+	return []Category{{ID: "490", Name: "Dark Souls III"}}, nil
+}
+func (f *fakeChannel) Top(context.Context) ([]Category, error) {
+	return []Category{{ID: "1", Name: "Just Chatting"}, {ID: "2", Name: "Minecraft"}, {ID: "3", Name: "Chess"}}, nil
+}
+
+func TestChannelOps(t *testing.T) {
+	meta := baseMeta("chan")
+	meta.Permissions = []string{PermChannel}
+	mod := &fakeModule{meta: meta, handler: func(*fakeInst, string, []byte) ([]byte, error) { return nil, nil }}
+	fc := &fakeChannel{info: ChannelInfo{Title: "Speedrun", GameID: "490", GameName: "Dark Souls III"}}
+	svc := Services{Channel: fc}
+	call := func(p *Plugin, op, arg string) map[string]any {
+		var m map[string]any
+		_ = json.Unmarshal(p.hostCall(context.Background(), op, []byte(arg)), &m)
+		return m
+	}
+
+	denied := newTestPlugin(t, mod, svc)
+	if m := call(denied, "channel.get", `{}`); m["error"] == nil {
+		t.Fatalf("без права канал недоступен: %v", m)
+	}
+
+	p := newTestPlugin(t, &fakeModule{meta: meta, handler: mod.handler}, svc, PermChannel)
+	if m := call(p, "channel.get", ``); m["title"] != "Speedrun" || m["gameId"] != "490" || m["gameName"] != "Dark Souls III" {
+		t.Fatalf("get: %v", m)
+	}
+	if m := call(p, "channel.update", `{"title":"New","gameId":"0"}`); m["error"] != nil || len(fc.updates) != 1 || fc.updates[0] != "New|0" {
+		t.Fatalf("update: %v %v", m, fc.updates)
+	}
+	if call(p, "channel.update", `{"gameId":"9"}`); fc.updates[1] != "-|9" {
+		t.Fatalf("название не должно меняться, если не передано: %v", fc.updates)
+	}
+	m := call(p, "channel.categories", `{"query":"dark","first":5}`)
+	cs, _ := m["categories"].([]any)
+	if len(cs) != 1 || fc.queries[0] != "dark" {
+		t.Fatalf("categories: %v %v", m, fc.queries)
+	}
+	if m := call(p, "channel.categories", `{"query":"none"}`); m["categories"] == nil {
+		t.Fatalf("пустой результат — [], а не null: %v", m)
+	}
+	m = call(p, "channel.topCategories", `{"first":2}`)
+	if cs, _ := m["categories"].([]any); len(cs) != 2 {
+		t.Fatalf("top first=2: %v", m)
+	}
+	if m := call(p, "channel.topCategories", `{"first":101}`); m["error"] == nil {
+		t.Fatalf("first > 100 должно отклоняться: %v", m)
+	}
+	if m := call(p, "channel.categories", `nope`); m["error"] == nil {
+		t.Fatalf("битые аргументы: %v", m)
+	}
+
+	// ошибка Twitch доходит до плагина как есть
+	fc.fail = errors.New("connect it again")
+	p2 := newTestPlugin(t, &fakeModule{meta: meta, handler: mod.handler}, svc, PermChannel)
+	if m := call(p2, "channel.update", `{"title":"x"}`); m["error"] != "connect it again" {
+		t.Fatalf("%v", m)
+	}
+	// без сервиса
+	p3 := newTestPlugin(t, &fakeModule{meta: meta, handler: mod.handler}, Services{}, PermChannel)
+	if m := call(p3, "channel.get", `{}`); m["error"] == nil {
+		t.Fatalf("без сервиса: %v", m)
+	}
+}
+
+func TestChannelLimits(t *testing.T) {
+	meta := baseMeta("chan")
+	meta.Permissions = []string{PermChannel}
+	mod := &fakeModule{meta: meta, handler: func(*fakeInst, string, []byte) ([]byte, error) { return nil, nil }}
+	fc := &fakeChannel{}
+	p := newTestPlugin(t, mod, Services{Channel: fc}, PermChannel)
+	run := func(op, arg string) string {
+		var m map[string]any
+		_ = json.Unmarshal(p.hostCall(context.Background(), op, []byte(arg)), &m)
+		s, _ := m["error"].(string)
+		return s
+	}
+	for i := 0; i < searchBurst+2; i++ {
+		got := run("channel.categories", `{"query":"dark"}`)
+		if (i >= searchBurst) != (got == "rate limit exceeded") {
+			t.Fatalf("поиск %d: %q", i, got)
+		}
+	}
+	if len(fc.queries) != searchBurst {
+		t.Fatalf("до Twitch дошло %d поисков, ожидалось %d", len(fc.queries), searchBurst)
+	}
+	for i := 0; i < updateBurst+1; i++ {
+		got := run("channel.update", `{"title":"x"}`)
+		if (i >= updateBurst) != (got == "rate limit exceeded") {
+			t.Fatalf("изменение %d: %q", i, got)
+		}
+	}
+	// лимиты независимы: изменение не съело поиск, чтение не ограничено
+	if got := run("channel.get", `{}`); got != "" {
+		t.Fatalf("get: %q", got)
+	}
+}
+
+func TestChatAutoMod(t *testing.T) {
+	meta := baseMeta("mod")
+	meta.Permissions = []string{PermChatAutoMod}
+	mod := &fakeModule{meta: meta, handler: func(*fakeInst, string, []byte) ([]byte, error) { return nil, nil }}
+	var got []ModerateAction
+	svc := Services{Moderate: func(_ context.Context, a ModerateAction) error { got = append(got, a); return nil }}
+	call := func(p *Plugin, arg string) map[string]any {
+		var m map[string]any
+		_ = json.Unmarshal(p.hostCall(context.Background(), "chat.automod", []byte(arg)), &m)
+		return m
+	}
+
+	// без выданного права ничего не выполняется; право chat.moderate его не заменяет
+	denied := newTestPlugin(t, mod, svc, PermChatModerate)
+	if m := call(denied, `{"messageId":"m1","userId":"7","action":"allow"}`); m["error"] == nil || len(got) != 0 {
+		t.Fatalf("без права chat.automod решение не проходит: %v", m)
+	}
+
+	p := newTestPlugin(t, &fakeModule{meta: meta, handler: mod.handler}, svc, PermChatAutoMod)
+	if m := call(p, `{"messageId":"abc-123","userId":"42","action":"allow","channel":"evil"}`); m["error"] != nil {
+		t.Fatalf("allow: %v", m)
+	}
+	if m := call(p, `{"messageId":"abc-124","userId":"42","action":"deny"}`); m["error"] != nil {
+		t.Fatalf("deny: %v", m)
+	}
+	want := []ModerateAction{{Op: "automod.allow", MessageID: "abc-123", UserID: "42"}, {Op: "automod.deny", MessageID: "abc-124", UserID: "42"}}
+	if len(got) != 2 || got[0] != want[0] || got[1] != want[1] {
+		t.Fatalf("got %+v", got)
+	}
+
+	// неверные аргументы до хоста не доходят
+	got = nil
+	for _, a := range []string{`{}`, `nope`, `{"messageId":"m1","userId":"7"}`, `{"messageId":"m1","userId":"7","action":"maybe"}`,
+		`{"messageId":"a b","userId":"7","action":"allow"}`, `{"messageId":"m1","userId":"../7","action":"allow"}`, `{"userId":"7","action":"allow"}`} {
+		if m := call(p, a); m["error"] == nil {
+			t.Fatalf("%.40s должно отклоняться", a)
+		}
+	}
+	if len(got) != 0 {
+		t.Fatalf("до хоста дошло лишнее: %+v", got)
+	}
+
+	// без сервиса (нет Twitch) — ошибка, а не паника
+	nosvc := newTestPlugin(t, &fakeModule{meta: meta, handler: mod.handler}, Services{}, PermChatAutoMod)
+	if m := call(nosvc, `{"messageId":"m1","userId":"7","action":"allow"}`); m["error"] == nil {
+		t.Fatal("без сервиса решение недоступно")
+	}
+}
+
+func TestDeliverTwitchEvents(t *testing.T) {
+	meta := baseMeta("ev")
+	meta.Permissions = []string{PermTwitchEvents}
+	meta.Subscriptions = []string{EventTwitchEvents}
+	var mu sync.Mutex
+	var got []string
+	mod := &fakeModule{meta: meta, handler: func(_ *fakeInst, _ string, arg []byte) ([]byte, error) {
+		mu.Lock()
+		got = append(got, string(arg))
+		mu.Unlock()
+		return nil, nil
+	}}
+	p := newTestPlugin(t, mod, Services{})
+	ev := map[string]any{"kind": "follow", "id": "f1", "login": "viewer"}
+	if p.Deliver(EventTwitchEvents, ev) {
+		t.Fatal("без разрешения twitch.events событие не доставляется")
+	}
+	p.setGrants([]string{PermTwitchEvents})
+	if !p.Deliver(EventTwitchEvents, ev) {
+		t.Fatal("подписка и разрешение есть: событие должно быть доставлено")
+	}
+	waitFor(t, "twitch event", func() bool { mu.Lock(); defer mu.Unlock(); return len(got) == 1 })
+	mu.Lock()
+	defer mu.Unlock()
+	if !strings.Contains(got[0], `"type":"twitch.events"`) || !strings.Contains(got[0], `"login":"viewer"`) {
+		t.Fatalf("событие: %s", got[0])
+	}
+}
+
+func TestDeliverAutoMod(t *testing.T) {
+	meta := baseMeta("mod")
+	meta.Permissions = []string{PermChatAutoMod}
+	meta.Subscriptions = []string{EventAutoMod}
+	var mu sync.Mutex
+	var got []string
+	mod := &fakeModule{meta: meta, handler: func(_ *fakeInst, _ string, arg []byte) ([]byte, error) {
+		mu.Lock()
+		got = append(got, string(arg))
+		mu.Unlock()
+		return nil, nil
+	}}
+	p := newTestPlugin(t, mod, Services{})
+	ev := map[string]any{"event": "hold", "messageId": "m1", "userId": "7", "text": "damn it"}
+	if p.Deliver(EventAutoMod, ev) {
+		t.Fatal("без разрешения chat.automod событие не доставляется")
+	}
+	p.setGrants([]string{PermChatAutoMod})
+	if !p.Deliver(EventAutoMod, ev) {
+		t.Fatal("подписка и разрешение есть: событие должно быть доставлено")
+	}
+	waitFor(t, "automod event", func() bool { mu.Lock(); defer mu.Unlock(); return len(got) == 1 })
+	mu.Lock()
+	defer mu.Unlock()
+	if !strings.Contains(got[0], `"type":"chat.automod"`) || !strings.Contains(got[0], `"text":"damn it"`) {
+		t.Fatalf("событие: %s", got[0])
+	}
+	// задержанные сообщения не приходят как обычный чат: общий чат им не канал
+	if p.DeliverChat(ev) {
+		t.Fatal("DeliverChat не должен принимать сообщения AutoMod: подписки chat.message нет")
+	}
+}
+
+func TestChatModerateIsLimited(t *testing.T) {
+	meta := baseMeta("mod")
+	meta.Permissions = []string{PermChatModerate}
+	mod := &fakeModule{meta: meta, handler: func(*fakeInst, string, []byte) ([]byte, error) { return nil, nil }}
+	n := 0
+	p := newTestPlugin(t, mod, Services{Moderate: func(context.Context, ModerateAction) error { n++; return nil }}, PermChatModerate)
+	for i := 0; i < modBurst+3; i++ {
+		var m map[string]any
+		_ = json.Unmarshal(p.hostCall(context.Background(), "chat.delete", []byte(`{"messageId":"m1"}`)), &m)
+		if i >= modBurst && m["error"] != "rate limit exceeded" {
+			t.Fatalf("попытка %d должна упереться в лимит: %v", i, m)
+		}
+	}
+	if n != modBurst {
+		t.Fatalf("прошло %d, ожидалось %d", n, modBurst)
+	}
+}
+
+func TestChatModerateServiceErrorAndUnavailable(t *testing.T) {
+	meta := baseMeta("mod")
+	meta.Permissions = []string{PermChatModerate}
+	mod := &fakeModule{meta: meta, handler: func(*fakeInst, string, []byte) ([]byte, error) { return nil, nil }}
+	var m map[string]any
+	p := newTestPlugin(t, mod, Services{}, PermChatModerate)
+	_ = json.Unmarshal(p.hostCall(context.Background(), "chat.ban", []byte(`{"userId":"1"}`)), &m)
+	if m["error"] == nil {
+		t.Fatal("без сервиса модерация недоступна")
+	}
+	p2 := newTestPlugin(t, &fakeModule{meta: meta, handler: mod.handler}, Services{Moderate: func(context.Context, ModerateAction) error { return errors.New("connect it again") }}, PermChatModerate)
+	m = nil
+	_ = json.Unmarshal(p2.hostCall(context.Background(), "chat.ban", []byte(`{"userId":"1"}`)), &m)
+	if m["error"] != "connect it again" {
+		t.Fatalf("ошибка хоста должна дойти до плагина: %v", m)
+	}
+}
+
 // Subscribers — в этих тестах подписчиков нет: потоки net.local не запускаются.
 func (b *fakeBus) Subscribers(string, string) int { return 0 }
+
+func TestDeliverChat(t *testing.T) {
+	meta := baseMeta("chat")
+	meta.Permissions = []string{PermChatRead}
+	meta.Subscriptions = []string{EventChatMessage}
+	var mu sync.Mutex
+	var got []string
+	mod := &fakeModule{meta: meta, handler: func(_ *fakeInst, _ string, arg []byte) ([]byte, error) {
+		mu.Lock()
+		got = append(got, string(arg))
+		mu.Unlock()
+		return nil, nil
+	}}
+	p := newTestPlugin(t, mod, Services{})
+	ev := map[string]any{"event": "message", "channel": "streamer", "message": map[string]any{"id": "m1", "text": "hi"}}
+	if p.DeliverChat(ev) {
+		t.Fatal("без разрешения chat.read чат не доставляется")
+	}
+	p.setGrants([]string{PermChatRead})
+	if p.Deliver(EventChatMessage, ev) {
+		t.Fatal("общий Deliver не должен пропускать чат мимо фильтра")
+	}
+	if !p.DeliverChat(ev) {
+		t.Fatal("подписка и разрешение есть: событие должно быть доставлено")
+	}
+	waitFor(t, "chat event", func() bool { mu.Lock(); defer mu.Unlock(); return len(got) == 1 })
+	mu.Lock()
+	defer mu.Unlock()
+	if !strings.Contains(got[0], `"type":"chat.message"`) || !strings.Contains(got[0], `"event":"message"`) || !strings.Contains(got[0], `"text":"hi"`) {
+		t.Fatalf("событие: %s", got[0])
+	}
+}
+
+func TestDeliverChatNeedsSubscription(t *testing.T) {
+	meta := baseMeta("quiet")
+	meta.Permissions = []string{PermChatRead}
+	mod := &fakeModule{meta: meta, handler: func(*fakeInst, string, []byte) ([]byte, error) { return nil, nil }}
+	p := newTestPlugin(t, mod, Services{}, PermChatRead)
+	if p.DeliverChat(map[string]any{"event": "message"}) {
+		t.Fatal("плагин без подписки chat.message чат не получает")
+	}
+}
 
 func TestDeliverCommand(t *testing.T) {
 	meta := baseMeta("cmd")

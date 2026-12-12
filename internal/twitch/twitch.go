@@ -29,9 +29,9 @@ const (
 )
 
 // Scopes — права по ролям. Чат читается и пишется через IRC (chat:read / chat:edit); стримеру — ещё награды за баллы канала
-// (заявки на треки): читать погашения через EventSub и управлять наградами.
+// (заявки на треки): читать погашения через EventSub и управлять наградами; и модерация чата (удалить сообщение, timeout, бан, решения по сообщениям AutoMod).
 var Scopes = map[string][]string{
-	RoleStreamer: {"chat:read", "chat:edit", ScopeReadRedemptions, ScopeManageRedemptions},
+	RoleStreamer: {"chat:read", "chat:edit", ScopeReadRedemptions, ScopeManageRedemptions, ScopeManageChatMessages, ScopeManageBans, ScopeManageBroadcast, ScopeManageAutomod, ScopeReadFollowers, ScopeReadSubs, ScopeReadBits},
 	RoleBot:      {"chat:read", "chat:edit"},
 }
 
@@ -89,6 +89,7 @@ type Manager struct {
 	dev       deviceStore   // подключения по коду (Device Code Grant Flow)
 	pollMin   time.Duration // не чаще этого опрашиваем токен (в тестах короче)
 	onConnect func(Account)
+	cats      catCache // кэш поиска категорий (helix.go)
 }
 
 func New(st Storage) *Manager {

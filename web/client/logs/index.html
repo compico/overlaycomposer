@@ -1,0 +1,151 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Overlay Composer — logs</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root { color-scheme: dark; --bg: #15171c; --panel: #1d2027; --line: #2c313b; --fg: #e6e8ee; --dim: #8b93a3; --accent: #6d5efc;
+          --debug: #8b93a3; --info: #e6e8ee; --warn: #f5b942; --error: #ff6b6b; --log: #7fb7ff; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); font: 14px system-ui, "Segoe UI", sans-serif; }
+  body { display: flex; flex-direction: column; }
+  header { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 8px 12px; background: var(--panel); border-bottom: 1px solid var(--line); }
+  header h1 { margin: 0 8px 0 0; font-size: 15px; font-weight: 600; }
+  header .sp { flex: 1; }
+  #state { font-size: 12px; color: var(--dim); }
+  #state.on::before, #state.off::before { content: ""; display: inline-block; width: 8px; height: 8px; margin-right: 6px; border-radius: 50%; background: #3ecf5b; }
+  #state.off::before { background: var(--error); }
+  select, input, button { font: inherit; color: var(--fg); background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 4px 8px; }
+  input[type=search] { width: 220px; }
+  button { cursor: pointer; }
+  button:hover { border-color: var(--accent); }
+  button.on { background: var(--accent); border-color: var(--accent); }
+  label { display: inline-flex; gap: 4px; align-items: center; color: var(--dim); }
+  a { color: var(--accent); text-decoration: none; }
+  #log { flex: 1; overflow: auto; margin: 0; padding: 6px 12px; font: 12.5px/1.45 ui-monospace, Menlo, Consolas, monospace; }
+  .row { white-space: pre-wrap; overflow-wrap: anywhere; padding: 1px 0; border-bottom: 1px solid rgba(255,255,255,.03); }
+  .row.DEBUG { color: var(--debug); } .row.INFO { color: var(--info); } .row.WARN { color: var(--warn); }
+  .row.ERROR { color: var(--error); font-weight: 600; } .row.LOG { color: var(--log); }
+  .row mark { background: #5b4b00; color: inherit; border-radius: 2px; }
+  #empty { padding: 24px; color: var(--dim); }
+  footer { display: flex; gap: 12px; padding: 4px 12px; background: var(--panel); border-top: 1px solid var(--line); font-size: 12px; color: var(--dim); }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Logs</h1>
+  <span id="state" class="off">connecting…</span>
+  <span class="sp"></span>
+  <select id="level" aria-label="Minimum level" title="Show this level and above">
+    <option value="DEBUG">Debug+</option>
+    <option value="INFO">Info+</option>
+    <option value="WARN">Warn+</option>
+    <option value="ERROR">Error</option>
+  </select>
+  <input id="q" type="search" placeholder="Filter text (proxy-ws, source-3, …)" aria-label="Filter text">
+  <label><input id="scroll" type="checkbox" checked> Auto-scroll</label>
+  <button id="pause" title="Hold new lines while you read">Pause</button>
+  <button id="copy">Copy</button>
+  <button id="clear">Clear</button>
+  <a href="/">Dashboard</a>
+</header>
+<div id="log" role="log" aria-live="off"></div>
+<div id="empty">Waiting for log lines…</div>
+<footer><span id="count">0 lines</span><span id="held" hidden></span></footer>
+<script>
+(function () {
+  "use strict";
+  var MAX = 5000;                       // строк в окне: старые сверху убираются
+  var RANK = { DEBUG: 0, LOG: 1, INFO: 1, WARN: 2, ERROR: 3 };
+  var box = document.getElementById("log"), empty = document.getElementById("empty"), stateEl = document.getElementById("state");
+  var levelEl = document.getElementById("level"), qEl = document.getElementById("q"), scrollEl = document.getElementById("scroll");
+  var pauseEl = document.getElementById("pause"), countEl = document.getElementById("count"), heldEl = document.getElementById("held");
+  var all = [], held = [], paused = false, lastSeq = 0, retry = 500, ws = null;
+
+  try { levelEl.value = localStorage.getItem("oc-logs-level") || "DEBUG"; } catch (e) {}
+  if (!levelEl.value) levelEl.value = "DEBUG";
+
+  function matches(e) {
+    if (RANK[e.level] < RANK[levelEl.value]) return false;
+    var q = qEl.value.trim().toLowerCase();
+    return !q || e.line.toLowerCase().indexOf(q) >= 0;
+  }
+  // Текст строки — только через textContent/createTextNode: в логах бывают данные зрителей и сайтов.
+  function rowEl(e) {
+    var d = document.createElement("div");
+    d.className = "row " + e.level;
+    var q = qEl.value.trim(), i = q ? e.line.toLowerCase().indexOf(q.toLowerCase()) : -1;
+    if (i < 0) { d.textContent = e.line; return d; }
+    d.appendChild(document.createTextNode(e.line.slice(0, i)));
+    var m = document.createElement("mark"); m.textContent = e.line.slice(i, i + q.length); d.appendChild(m);
+    d.appendChild(document.createTextNode(e.line.slice(i + q.length)));
+    return d;
+  }
+  function stick() { if (scrollEl.checked) box.scrollTop = box.scrollHeight; }
+  function updateCount() {
+    countEl.textContent = box.childElementCount + " of " + all.length + " lines";
+    empty.hidden = all.length > 0;
+  }
+  function render() { // перерисовка после смены фильтра
+    var frag = document.createDocumentFragment();
+    all.forEach(function (e) { if (matches(e)) frag.appendChild(rowEl(e)); });
+    box.textContent = "";
+    box.appendChild(frag);
+    updateCount(); stick();
+  }
+  function push(list) {
+    var frag = document.createDocumentFragment(), shown = 0;
+    list.forEach(function (e) {
+      if (e.seq <= lastSeq) return; // повтор после переподключения
+      lastSeq = e.seq;
+      all.push(e);
+      if (matches(e)) { frag.appendChild(rowEl(e)); shown++; }
+    });
+    if (all.length > MAX) all.splice(0, all.length - MAX);
+    if (shown) box.appendChild(frag);
+    while (box.childElementCount > MAX) box.removeChild(box.firstChild);
+    updateCount(); stick();
+  }
+  function onEntries(list) {
+    if (paused) { held = held.concat(list); if (held.length > MAX) held.splice(0, held.length - MAX); heldEl.hidden = false; heldEl.textContent = held.length + " new lines held"; return; }
+    push(list);
+  }
+  function setPaused(v) {
+    paused = v; pauseEl.classList.toggle("on", v); pauseEl.textContent = v ? "Resume" : "Pause";
+    if (!v) { var h = held; held = []; heldEl.hidden = true; push(h); }
+  }
+
+  function connect() {
+    var url = (location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/api/logs/ws";
+    ws = new WebSocket(url);
+    ws.onopen = function () { retry = 500; stateEl.className = "on"; stateEl.textContent = "live"; };
+    ws.onmessage = function (ev) {
+      var m; try { m = JSON.parse(ev.data); } catch (e) { return; }
+      if (m.t === "backlog" && Array.isArray(m.entries)) onEntries(m.entries);
+      else if (m.t === "line" && m.entry) onEntries([m.entry]);
+    };
+    ws.onclose = function () {
+      stateEl.className = "off"; stateEl.textContent = "disconnected, retrying…";
+      setTimeout(connect, retry); retry = Math.min(retry * 2, 5000);
+    };
+    ws.onerror = function () { try { ws.close(); } catch (e) {} };
+  }
+
+  levelEl.onchange = function () { try { localStorage.setItem("oc-logs-level", levelEl.value); } catch (e) {} render(); };
+  qEl.oninput = render;
+  pauseEl.onclick = function () { setPaused(!paused); };
+  document.getElementById("clear").onclick = function () { all = []; held = []; heldEl.hidden = true; render(); };
+  document.getElementById("copy").onclick = function (ev) {
+    var text = all.filter(matches).map(function (e) { return e.line; }).join("\n"), btn = ev.currentTarget;
+    function done(ok) { btn.textContent = ok ? "Copied" : "Copy failed"; setTimeout(function () { btn.textContent = "Copy"; }, 1200); }
+    if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text).then(function () { done(true); }, function () { done(false); });
+    else done(false);
+  };
+  box.addEventListener("wheel", function (e) { if (e.deltaY < 0) scrollEl.checked = false; }, { passive: true });
+  connect();
+})();
+</script>
+</body>
+</html>

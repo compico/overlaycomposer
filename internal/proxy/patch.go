@@ -104,7 +104,7 @@ var BlockedHosts = []string{"mytopf.com", "top-fwz1.mail.ru"}
 // KnownRouterSites — сайты-SPA, чей клиентский роутер ждёт маршруты от корня (без basename); для них режим «SPA-роутер»
 // источника в положении «Auto» включён сам. Остальным по умолчанию адрес не трогаем: относительные URL в статической вёрстке
 // разрешаются от адреса страницы. Для сайта вне списка режим включается в свойствах источника (SourceData.Router).
-var KnownRouterSites = []string{"memealerts.com"}
+var KnownRouterSites = []string{"memealerts.com", "donationalerts.com"}
 
 // routerEnabled — скрывать ли от страницы префикс /proxy/<id> в location.pathname: явный выбор источника важнее списка.
 func routerEnabled(site, mode string) bool {

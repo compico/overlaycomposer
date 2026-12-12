@@ -17,7 +17,9 @@ type Handlers struct {
 	Tooltip   string
 	Autostart *bool // nil — пункт не показываем
 
+	OnOpenDashboard   func()
 	OnOpenEditor      func()
+	OnOpenLogs        func()
 	OnOpenData        func()
 	OnToggleAutostart func()
 	OnUpdate          func() // клик по пункту «Доступна версия …»
@@ -52,8 +54,10 @@ func (t *Tray) Run(ready func()) {
 		systray.SetTitle(t.h.Title)
 		systray.SetTooltip(t.h.Tooltip)
 
+		dash := systray.AddMenuItem("Открыть Dashboard", "")
 		open := systray.AddMenuItem("Открыть редактор", "")
 		data := systray.AddMenuItem("Открыть папку с данными", "")
+		logs := systray.AddMenuItem("Открыть логи", "")
 		if t.h.Autostart != nil {
 			systray.AddSeparator()
 			t.auto = systray.AddMenuItemCheckbox("Запускать при входе в систему", "", *t.h.Autostart)
@@ -78,10 +82,14 @@ func (t *Tray) Run(ready func()) {
 			}
 			for {
 				select {
+				case <-dash.ClickedCh:
+					call(t.h.OnOpenDashboard)
 				case <-open.ClickedCh:
 					call(t.h.OnOpenEditor)
 				case <-data.ClickedCh:
 					call(t.h.OnOpenData)
+				case <-logs.ClickedCh:
+					call(t.h.OnOpenLogs)
 				case <-autoCh:
 					call(t.h.OnToggleAutostart)
 				case <-updCh:

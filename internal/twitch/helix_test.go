@@ -24,6 +24,8 @@ type helixFake struct {
 	calls []helixCall
 	// manageable — id наград, созданных «нашим» приложением
 	manageable map[string]bool
+	// reject — подписки EventSub, которые Twitch отвергает: ключ «тип@версия»
+	reject map[string]bool
 }
 
 func newHelixFake(t *testing.T) *helixFake {
@@ -52,7 +54,34 @@ func newHelixFake(t *testing.T) *helixFake {
 				return
 			}
 			_, _ = w.Write([]byte(`{"data":[{}]}`))
+		case r.Method == "GET" && r.URL.Path == "/helix/channels":
+			_, _ = w.Write([]byte(`{"data":[{"broadcaster_id":"42","title":"Speedrun","game_id":"490","game_name":"Dark Souls III"}]}`))
+		case r.Method == "PATCH" && r.URL.Path == "/helix/channels":
+			w.WriteHeader(204)
+		case r.Method == "GET" && r.URL.Path == "/helix/chat/badges/global":
+			_, _ = w.Write([]byte(`{"data":[{"set_id":"moderator","versions":[{"id":"1","image_url_1x":"https://static-cdn.jtvnw.net/badges/v1/m/1","image_url_2x":"https://static-cdn.jtvnw.net/badges/v1/m/2","image_url_4x":"https://static-cdn.jtvnw.net/badges/v1/m/3","title":"Moderator"}]}]}`))
+		case r.Method == "GET" && r.URL.Path == "/helix/chat/badges":
+			_, _ = w.Write([]byte(`{"data":[{"set_id":"subscriber","versions":[{"id":"12","image_url_1x":"https://static-cdn.jtvnw.net/badges/v1/s/1","image_url_2x":"https://static-cdn.jtvnw.net/badges/v1/s/2","title":"12-Month Subscriber"}]}]}`))
+		case r.Method == "GET" && r.URL.Path == "/helix/search/categories":
+			_, _ = w.Write([]byte(`{"data":[{"id":"490","name":"Dark Souls III","box_art_url":"https://static-cdn.jtvnw.net/ttv-boxart/490-52x72.jpg"},{"id":"491","name":"Dark Souls Remastered","box_art_url":"https://evil.example/a.jpg"}]}`))
+		case r.Method == "GET" && r.URL.Path == "/helix/games/top":
+			_, _ = w.Write([]byte(`{"data":[{"id":"1","name":"Just Chatting","box_art_url":"https://static-cdn.jtvnw.net/ttv-boxart/1-{width}x{height}.jpg"},{"id":"2","name":"Minecraft"}]}`))
+		case r.Method == "GET" && r.URL.Path == "/helix/games":
+			_, _ = w.Write([]byte(`{"data":[{"id":"490","name":"Dark Souls III","box_art_url":"https://static-cdn.jtvnw.net/ttv-boxart/490-{width}x{height}.jpg"}]}`))
+		case r.Method == "DELETE" && r.URL.Path == "/helix/moderation/chat":
+			w.WriteHeader(204)
+		case r.Method == "POST" && r.URL.Path == "/helix/moderation/bans":
+			_, _ = w.Write([]byte(`{"data":[{}]}`))
+		case r.Method == "POST" && r.URL.Path == "/helix/moderation/automod/message":
+			w.WriteHeader(204)
 		case r.Method == "POST" && r.URL.Path == "/helix/eventsub/subscriptions":
+			typ, _ := c.Body["type"].(string)
+			ver, _ := c.Body["version"].(string)
+			if f.reject[typ+"@"+ver] {
+				w.WriteHeader(400)
+				_, _ = w.Write([]byte(`{"message":"subscription type and version is not supported"}`))
+				return
+			}
 			w.WriteHeader(202)
 			_, _ = w.Write([]byte(`{"data":[{}]}`))
 		default:
@@ -166,5 +195,209 @@ func TestRewardsNeedScopesAndAccount(t *testing.T) {
 	}
 	if f.count() != 0 {
 		t.Fatal("без прав запросов к Twitch быть не должно")
+	}
+}
+
+func TestDeleteChatMessage(t *testing.T) {
+	m, f, _ := newRewardsManager(t, ScopeManageChatMessages)
+	if err := m.DeleteChatMessage(context.Background(), "abc-123"); err != nil {
+		t.Fatal(err)
+	}
+	c := f.last()
+	if c.Method != "DELETE" || c.Path != "/helix/moderation/chat" || c.Auth != "Bearer tok" {
+		t.Fatalf("%+v", c)
+	}
+	for _, want := range []string{"broadcaster_id=42", "moderator_id=42", "message_id=abc-123"} {
+		if !strings.Contains(c.Query, want) {
+			t.Fatalf("в запросе нет %s: %s", want, c.Query)
+		}
+	}
+	if err := m.DeleteChatMessage(context.Background(), "../x"); !errors.Is(err, ErrInvalidModeration) {
+		t.Fatalf("плохой id принят: %v", err)
+	}
+}
+
+func TestBanAndTimeout(t *testing.T) {
+	m, f, _ := newRewardsManager(t, ScopeManageBans)
+	ctx := context.Background()
+	if err := m.Ban(ctx, "777", 600, "spam"); err != nil {
+		t.Fatal(err)
+	}
+	c := f.last()
+	data, _ := c.Body["data"].(map[string]any)
+	if c.Method != "POST" || c.Path != "/helix/moderation/bans" || data["user_id"] != "777" || data["duration"] != float64(600) || data["reason"] != "spam" || !strings.Contains(c.Query, "moderator_id=42") {
+		t.Fatalf("timeout: %+v", c)
+	}
+	if err := m.Ban(ctx, "777", 0, ""); err != nil {
+		t.Fatal(err)
+	}
+	data, _ = f.last().Body["data"].(map[string]any)
+	if _, has := data["duration"]; has || data["user_id"] != "777" {
+		t.Fatalf("бан не должен нести duration: %+v", data)
+	}
+	n := f.count()
+	for _, bad := range []struct {
+		id  string
+		sec int
+	}{{"", 0}, {"a b", 0}, {"777", -1}, {"777", maxTimeoutSeconds + 1}} {
+		if err := m.Ban(ctx, bad.id, bad.sec, ""); !errors.Is(err, ErrInvalidModeration) {
+			t.Fatalf("%+v принято: %v", bad, err)
+		}
+	}
+	if f.count() != n {
+		t.Fatal("неверные запросы дошли до Twitch")
+	}
+}
+
+func TestModerationNeedsScopes(t *testing.T) {
+	m, f, _ := newRewardsManager(t) // только права на награды: старое подключение
+	if err := m.DeleteChatMessage(context.Background(), "abc"); !errors.Is(err, ErrNeedScopes) {
+		t.Fatalf("ожидалась ErrNeedScopes: %v", err)
+	}
+	if err := m.Ban(context.Background(), "777", 0, ""); !errors.Is(err, ErrNeedScopes) || f.count() != 0 {
+		t.Fatalf("ожидалась ErrNeedScopes без обращения к Twitch: %v", err)
+	}
+}
+
+func TestChannelInfo(t *testing.T) {
+	m, f, _ := newRewardsManager(t) // прав на изменение не нужно
+	want := ChannelInfo{Title: "Speedrun", GameID: "490", GameName: "Dark Souls III", BoxArt: "https://static-cdn.jtvnw.net/ttv-boxart/490-104x144.jpg"}
+	ci, err := m.ChannelInfo(context.Background())
+	if err != nil || ci != want {
+		t.Fatalf("%v %+v", err, ci)
+	}
+	if c := f.last(); c.Path != "/helix/games" || !strings.Contains(c.Query, "id=490") {
+		t.Fatalf("%+v", c)
+	}
+	n := f.count()
+	if ci, err := m.ChannelInfo(context.Background()); err != nil || ci != want || f.count() != n+1 { // картинка из кэша: только запрос канала
+		t.Fatalf("%v %+v, запросов %d (было %d)", err, ci, f.count(), n)
+	}
+}
+
+func TestUpdateChannel(t *testing.T) {
+	m, f, _ := newRewardsManager(t, ScopeManageBroadcast)
+	ctx := context.Background()
+	title, game := "  New stream  ", "490"
+	if err := m.UpdateChannel(ctx, &title, &game); err != nil {
+		t.Fatal(err)
+	}
+	c := f.last()
+	if c.Method != "PATCH" || c.Path != "/helix/channels" || c.Body["title"] != "New stream" || c.Body["game_id"] != "490" || !strings.Contains(c.Query, "broadcaster_id=42") {
+		t.Fatalf("%+v", c)
+	}
+	zero := "0" // снять категорию
+	if err := m.UpdateChannel(ctx, nil, &zero); err != nil {
+		t.Fatal(err)
+	}
+	if b := f.last().Body; b["game_id"] != "0" || b["title"] != nil {
+		t.Fatalf("тело: %+v", b)
+	}
+	n := f.count()
+	empty, long, bad := " ", strings.Repeat("я", maxTitleRunes+1), "49 0"
+	for _, a := range []struct{ t, g *string }{{nil, nil}, {&empty, nil}, {&long, nil}, {nil, &bad}} {
+		if err := m.UpdateChannel(ctx, a.t, a.g); !errors.Is(err, ErrInvalidChannel) {
+			t.Fatalf("принято: %v", err)
+		}
+	}
+	if f.count() != n {
+		t.Fatal("неверные запросы дошли до Twitch")
+	}
+	old, f2, _ := newRewardsManager(t) // подключение без права на изменение канала
+	if err := old.UpdateChannel(ctx, &title, nil); !errors.Is(err, ErrNeedScopes) || f2.count() != 0 {
+		t.Fatalf("ожидалась ErrNeedScopes без обращения к Twitch: %v", err)
+	}
+}
+
+func TestSearchCategoriesCachesAndSkipsShortQueries(t *testing.T) {
+	m, f, _ := newRewardsManager(t)
+	ctx := context.Background()
+	now := time.Now()
+	m.now = func() time.Time { return now }
+
+	for _, q := range []string{"", " ", "d"} {
+		cs, err := m.SearchCategories(ctx, q, 10)
+		if err != nil || len(cs) != 0 || cs == nil {
+			t.Fatalf("%q: %v %v", q, cs, err)
+		}
+	}
+	if f.count() != 0 {
+		t.Fatal("короткий запрос ушёл в Twitch")
+	}
+	cs, err := m.SearchCategories(ctx, "dark  souls", 10)
+	if err != nil || len(cs) != 2 || cs[0].Name != "Dark Souls III" {
+		t.Fatalf("%v %+v", err, cs)
+	}
+	c := f.last()
+	if c.Path != "/helix/search/categories" || !strings.Contains(c.Query, "query=dark+souls") || !strings.Contains(c.Query, "first=10") || strings.Contains(c.Query, "broadcaster_id") {
+		t.Fatalf("%+v", c)
+	}
+	// тот же запрос в другом регистре и с лишними пробелами — из кэша
+	if _, err := m.SearchCategories(ctx, " Dark Souls ", 10); err != nil || f.count() != 1 {
+		t.Fatalf("кэш не сработал: %v, запросов %d", err, f.count())
+	}
+	now = now.Add(searchCacheTTL + time.Second) // кэш протух
+	if _, err := m.SearchCategories(ctx, "dark souls", 10); err != nil || f.count() != 2 {
+		t.Fatalf("протухший кэш: %v, запросов %d", err, f.count())
+	}
+	if _, err := m.SearchCategories(ctx, strings.Repeat("a", maxSearchRunes+1), 10); !errors.Is(err, ErrInvalidChannel) {
+		t.Fatalf("слишком длинный запрос принят: %v", err)
+	}
+}
+
+func TestTopCategoriesCached(t *testing.T) {
+	m, f, st := newRewardsManager(t)
+	// Часы сдвигаются больше чем на час: токен должен жить дольше, иначе менеджер пойдёт обновлять его.
+	acc := st.accs[RoleStreamer]
+	acc.ExpiresAt = time.Now().Add(24 * time.Hour)
+	st.accs[RoleStreamer] = acc
+	ctx := context.Background()
+	now := time.Now()
+	m.now = func() time.Time { return now }
+	for i := 0; i < 3; i++ {
+		cs, err := m.TopCategories(ctx)
+		if err != nil || len(cs) != 2 || cs[1].Name != "Minecraft" || cs[0].BoxArt != "https://static-cdn.jtvnw.net/ttv-boxart/1-104x144.jpg" || cs[1].BoxArt != "" {
+			t.Fatalf("%v %+v", err, cs)
+		}
+	}
+	if f.count() != 1 || !strings.Contains(f.last().Query, "first=100") {
+		t.Fatalf("запросов %d: %+v", f.count(), f.last())
+	}
+	now = now.Add(topCacheTTL + time.Second)
+	if _, err := m.TopCategories(ctx); err != nil || f.count() != 2 {
+		t.Fatalf("после TTL: %v, запросов %d", err, f.count())
+	}
+}
+
+func TestBoxArtURL(t *testing.T) {
+	for in, want := range map[string]string{
+		"https://static-cdn.jtvnw.net/ttv-boxart/1-{width}x{height}.jpg": "https://static-cdn.jtvnw.net/ttv-boxart/1-104x144.jpg",
+		"https://static-cdn.jtvnw.net/ttv-boxart/1_IGDB-52x72.jpg":       "https://static-cdn.jtvnw.net/ttv-boxart/1_IGDB-104x144.jpg",
+		"https://evil.example/a-52x72.jpg":                               "",
+		"http://static-cdn.jtvnw.net/a-52x72.jpg":                        "",
+		"": "",
+	} {
+		if got := boxArtURL(in); got != want {
+			t.Errorf("%q: %q, ожидалось %q", in, got, want)
+		}
+	}
+}
+
+func TestChatBadges(t *testing.T) {
+	m, f, _ := newRewardsManager(t) // права не нужны
+	g, err := m.ChatBadges(context.Background(), "")
+	if err != nil || len(g) != 1 || g[0].ID != "moderator" || g[0].Versions[0].ImageURL != "https://static-cdn.jtvnw.net/badges/v1/m/3" || g[0].Versions[0].Title != "Moderator" {
+		t.Fatalf("%v %+v", err, g)
+	}
+	if c := f.last(); c.Path != "/helix/chat/badges/global" || c.Query != "" || c.Auth != "Bearer tok" {
+		t.Fatalf("global: %+v", c)
+	}
+	// у значка канала нет 4x: берётся самая крупная из оставшихся
+	c, err := m.ChatBadges(context.Background(), "77")
+	if err != nil || len(c) != 1 || c[0].Versions[0].ID != "12" || c[0].Versions[0].ImageURL != "https://static-cdn.jtvnw.net/badges/v1/s/2" {
+		t.Fatalf("%v %+v", err, c)
+	}
+	if call := f.last(); call.Path != "/helix/chat/badges" || call.Query != "broadcaster_id=77" {
+		t.Fatalf("channel: %+v", call)
 	}
 }

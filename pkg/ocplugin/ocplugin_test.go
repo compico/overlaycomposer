@@ -16,6 +16,7 @@ type op struct {
 type fakeHost struct {
 	ops     []op
 	storage map[string]json.RawMessage
+	reply   map[string]string // готовые ответы хоста по имени операции
 }
 
 func useFakeHost(t *testing.T) *fakeHost {
@@ -43,6 +44,9 @@ func useFakeHost(t *testing.T) *fakeHost {
 			delete(f.storage, a["key"].(string))
 		case "log":
 			return nil
+		}
+		if r, ok := f.reply[o]; ok {
+			return []byte(r)
 		}
 		return []byte(`{}`)
 	})
@@ -364,6 +368,89 @@ func TestChatCommandEvent(t *testing.T) {
 	}
 }
 
+func TestChatMessageEvent(t *testing.T) {
+	useFakeHost(t)
+	p := New(Meta{ID: "chat", Name: "Chat", Version: "1.0.0", Permissions: []string{PermChatRead}})
+	var got []ChatEvent
+	p.OnChatMessage(func(e ChatEvent) { got = append(got, e) })
+	if !strings.Contains(string(p.metaJSON()), `"chat.message"`) {
+		t.Fatalf("meta: %s", p.metaJSON())
+	}
+	p.dispatch("on_event", []byte(`{"type":"chat.message","data":{"event":"message","channel":"s","message":{"id":"m1","login":"v","displayName":"V","text":"hi","isMod":true,"emotes":[{"id":"25","start":0,"end":4}],"parts":[{"emote":"25","name":"Kappa","url":"https://x/25"},{"text":" hi"}],"timestamp":5}}}`))
+	p.dispatch("on_event", []byte(`{"type":"chat.message","data":{"event":"delete","targetId":"m1"}}`))
+	p.dispatch("on_event", []byte(`{"type":"chat.message","data":{"event":"status","connected":true}}`))
+	if len(got) != 3 {
+		t.Fatalf("events: %+v", got)
+	}
+	m := got[0].Message
+	if got[0].Event != "message" || m == nil || m.ID != "m1" || m.Login != "v" || !m.IsMod || len(m.Emotes) != 1 || m.Emotes[0].ID != "25" || m.Timestamp != 5 ||
+		len(m.Parts) != 2 || m.Parts[0].Emote != "25" || m.Parts[0].Name != "Kappa" || m.Parts[0].URL != "https://x/25" || m.Parts[1].Text != " hi" {
+		t.Fatalf("message: %+v", got[0])
+	}
+	if got[1].Event != "delete" || got[1].TargetID != "m1" {
+		t.Fatalf("delete: %+v", got[1])
+	}
+	if got[2].Event != "status" || got[2].Connected == nil || !*got[2].Connected {
+		t.Fatalf("status: %+v", got[2])
+	}
+	current = nil // New допускается один раз на .wasm: сбрасываем перед вторым плагином
+	if strings.Contains(string(New(Meta{ID: "x", Name: "X", Version: "1.0.0"}).metaJSON()), "chat.message") {
+		t.Fatal("без OnChatMessage подписки быть не должно")
+	}
+}
+
+func TestModerationCalls(t *testing.T) {
+	f := useFakeHost(t)
+	if err := DeleteMessage("m1"); err != nil {
+		t.Fatal(err)
+	}
+	if c := f.last("chat.delete"); c.Arg["messageId"] != "m1" {
+		t.Fatalf("chat.delete: %+v", c)
+	}
+	if err := Timeout("42", 600, "spam"); err != nil {
+		t.Fatal(err)
+	}
+	if c := f.last("chat.timeout"); c.Arg["userId"] != "42" || c.Arg["seconds"] != float64(600) || c.Arg["reason"] != "spam" {
+		t.Fatalf("chat.timeout: %+v", c)
+	}
+	if err := Ban("42", ""); err != nil {
+		t.Fatal(err)
+	}
+	if c := f.last("chat.ban"); c.Arg["userId"] != "42" {
+		t.Fatalf("chat.ban: %+v", c)
+	}
+}
+
+func TestChannelCalls(t *testing.T) {
+	f := useFakeHost(t)
+	f.reply = map[string]string{
+		"channel.get":           `{"title":"Speedrun","gameId":"490","gameName":"Dark Souls III"}`,
+		"channel.categories":    `{"categories":[{"id":"490","name":"Dark Souls III"}]}`,
+		"channel.topCategories": `{"categories":[]}`,
+	}
+	ci, err := GetChannel()
+	if err != nil || ci != (ChannelInfo{Title: "Speedrun", GameID: "490", GameName: "Dark Souls III"}) {
+		t.Fatalf("%v %+v", err, ci)
+	}
+	title := "New"
+	if err := UpdateChannel(ChannelUpdate{Title: &title}); err != nil {
+		t.Fatal(err)
+	}
+	if c := f.last("channel.update"); c.Arg["title"] != "New" || c.Arg["gameId"] != nil {
+		t.Fatalf("channel.update: %+v", c)
+	}
+	cs, err := SearchCategories("dark", 5)
+	if err != nil || len(cs) != 1 || cs[0].Name != "Dark Souls III" {
+		t.Fatalf("%v %+v", err, cs)
+	}
+	if c := f.last("channel.categories"); c.Arg["query"] != "dark" || c.Arg["first"] != float64(5) {
+		t.Fatalf("channel.categories: %+v", c)
+	}
+	if cs, err := TopCategories(100); err != nil || len(cs) != 0 {
+		t.Fatalf("%v %+v", err, cs)
+	}
+}
+
 func TestSayReply(t *testing.T) {
 	f := useFakeHost(t)
 	if err := SayReply("m1", "привет"); err != nil {
@@ -372,5 +459,143 @@ func TestSayReply(t *testing.T) {
 	c := f.last("chat.send")
 	if c.Arg["text"] != "привет" || c.Arg["replyTo"] != "m1" {
 		t.Fatalf("chat.send: %+v", c)
+	}
+}
+
+func TestOnAutoMod(t *testing.T) {
+	useFakeHost(t)
+	p := New(Meta{ID: "am", Name: "A", Version: "0.1.0", Permissions: []string{PermChatAutoMod}})
+	var got []AutoModEvent
+	p.OnAutoMod(func(e AutoModEvent) { got = append(got, e) })
+	if m := string(p.metaJSON()); !strings.Contains(m, `"chat.automod"`) || !strings.Contains(m, `"apiVersion":2`) {
+		t.Fatalf("подписка и API 2: %s", m)
+	}
+	p.dispatch("on_event", []byte(`{"type":"chat.automod","data":{"event":"hold","messageId":"m1","userId":"7","login":"v","name":"V","text":"damn it","reason":"automod","category":"profanity","level":2,"boundaries":[{"start":0,"end":4}],"heldAt":"2026-12-02T10:00:00Z"}}`))
+	p.dispatch("on_event", []byte(`{"type":"chat.automod","data":{"event":"update","messageId":"m1","userId":"7","status":"approved"}}`))
+	if len(got) != 2 || got[0].Event != "hold" || got[0].Text != "damn it" || got[0].Level != 2 || len(got[0].Boundaries) != 1 || got[0].Boundaries[0].End != 4 || got[1].Status != "approved" {
+		t.Fatalf("%+v", got)
+	}
+	current = nil
+	if strings.Contains(string(New(Meta{ID: "x", Name: "X", Version: "1.0.0"}).metaJSON()), "chat.automod") {
+		t.Fatal("без OnAutoMod подписки быть не должно")
+	}
+}
+
+func TestOnChannelEvent(t *testing.T) {
+	useFakeHost(t)
+	p := New(Meta{ID: "ce", Name: "C", Version: "0.1.0", Permissions: []string{PermTwitchEvents}})
+	var got []ChannelEvent
+	p.OnChannelEvent(func(e ChannelEvent) { got = append(got, e) })
+	if m := string(p.metaJSON()); !strings.Contains(m, `"twitch.events"`) || !strings.Contains(m, `"apiVersion":2`) {
+		t.Fatalf("подписка и API 2: %s", m)
+	}
+	p.dispatch("on_event", []byte(`{"type":"twitch.events","data":{"kind":"gift","id":"g1","anonymous":true,"tier":"1","count":5,"at":"2026-12-04T11:00:00Z"}}`))
+	p.dispatch("on_event", []byte(`{"type":"twitch.events","data":{"kind":"raid","id":"r1","userId":"9","login":"raider","name":"Raider","count":33}}`))
+	if len(got) != 2 || got[0].Kind != ChannelGift || !got[0].Anonymous || got[0].Count != 5 || got[1].Kind != ChannelRaid || got[1].Login != "raider" {
+		t.Fatalf("%+v", got)
+	}
+	current = nil
+	if strings.Contains(string(New(Meta{ID: "x", Name: "X", Version: "1.0.0"}).metaJSON()), "twitch.events") {
+		t.Fatal("без OnChannelEvent подписки быть не должно")
+	}
+}
+
+func TestResolveHeld(t *testing.T) {
+	f := useFakeHost(t)
+	if err := AllowHeld("m1", "7"); err != nil {
+		t.Fatal(err)
+	}
+	if c := f.last("chat.automod"); c.Arg["messageId"] != "m1" || c.Arg["userId"] != "7" || c.Arg["action"] != "allow" {
+		t.Fatalf("allow: %+v", c)
+	}
+	if err := DenyHeld("m2", "8"); err != nil {
+		t.Fatal(err)
+	}
+	if c := f.last("chat.automod"); c.Arg["messageId"] != "m2" || c.Arg["action"] != "deny" {
+		t.Fatalf("deny: %+v", c)
+	}
+}
+
+func TestSayAsStreamer(t *testing.T) {
+	f := useFakeHost(t)
+	if err := SayAsStreamer("привет"); err != nil {
+		t.Fatal(err)
+	}
+	c := f.last("chat.send")
+	if c.Arg["text"] != "привет" || c.Arg["as"] != "streamer" {
+		t.Fatalf("chat.send: %+v", c)
+	}
+}
+
+func TestAPIVersionNeeded(t *testing.T) {
+	apiOf := func(p *Plugin) int {
+		var m struct{ APIVersion int }
+		if err := json.Unmarshal(p.metaJSON(), &m); err != nil {
+			t.Fatal(err)
+		}
+		return m.APIVersion
+	}
+	current = nil
+	plain := New(Meta{ID: "plain", Name: "P", Version: "0.1.0"})
+	if v := apiOf(plain); v != 1 {
+		t.Fatalf("плагину без новых возможностей нужен API 1, получили %d", v)
+	}
+	current = nil
+	chat := New(Meta{ID: "chat", Name: "C", Version: "0.1.0", Permissions: []string{PermChatRead}})
+	chat.OnChatMessage(func(ChatEvent) {})
+	if v := apiOf(chat); v != 2 {
+		t.Fatalf("чтение чата — API 2, получили %d", v)
+	}
+	current = nil
+	mod := New(Meta{ID: "mod", Name: "M", Version: "0.1.0", Permissions: []string{PermChatModerate}})
+	if v := apiOf(mod); v != 2 {
+		t.Fatalf("модерация чата — API 2, получили %d", v)
+	}
+	current = nil
+	ch := New(Meta{ID: "ch", Name: "C", Version: "0.1.0", Permissions: []string{PermChannel}})
+	if v := apiOf(ch); v != 2 {
+		t.Fatalf("настройка канала — API 2, получили %d", v)
+	}
+	current = nil
+	am := New(Meta{ID: "am", Name: "A", Version: "0.1.0", Permissions: []string{PermChatAutoMod}})
+	if v := apiOf(am); v != 2 {
+		t.Fatalf("сообщения AutoMod — API 2, получили %d", v)
+	}
+	current = nil
+	te := New(Meta{ID: "te", Name: "T", Version: "0.1.0", Permissions: []string{PermTwitchEvents}})
+	if v := apiOf(te); v != 2 {
+		t.Fatalf("события канала — API 2, получили %d", v)
+	}
+	current = nil
+	as := New(Meta{ID: "as", Name: "A", Version: "0.1.0", Permissions: []string{PermChatAsStreamer}})
+	if v := apiOf(as); v != 2 {
+		t.Fatalf("запись от стримера — API 2, получили %d", v)
+	}
+	current = nil
+}
+
+func TestChatPartThirdPartyFields(t *testing.T) {
+	var ev ChatEvent
+	raw := `{"event":"message","message":{"text":"x","parts":[{"text":"hi "},{"emote":"a1","name":"KEKW","url":"https://cdn.7tv.app/emote/a1/3x.webp","provider":"7tv","zeroWidth":true}]}}`
+	if err := json.Unmarshal([]byte(raw), &ev); err != nil {
+		t.Fatal(err)
+	}
+	p := ev.Message.Parts[1]
+	if p.Provider != "7tv" || !p.ZeroWidth || p.Emote != "a1" || ev.Message.Parts[0].Provider != "" {
+		t.Fatalf("%+v", ev.Message.Parts)
+	}
+}
+
+func TestChatNoticeAndBadgeFields(t *testing.T) {
+	var ev ChatEvent
+	raw := `{"event":"notice","message":{"login":"v","text":"hi","badgeImages":[{"set":"subscriber","version":"12","title":"12-Month Subscriber","url":"https://static-cdn.jtvnw.net/badges/v1/a/3"}],` +
+		`"notice":{"kind":"watchstreak","text":"V watched 3 consecutive streams","streak":3}}}`
+	if err := json.Unmarshal([]byte(raw), &ev); err != nil {
+		t.Fatal(err)
+	}
+	m := ev.Message
+	if ev.Event != "notice" || m.Notice == nil || m.Notice.Kind != NoticeWatchStreak || m.Notice.Streak != 3 ||
+		len(m.BadgeImages) != 1 || m.BadgeImages[0].Set != "subscriber" || m.BadgeImages[0].Version != "12" {
+		t.Fatalf("%+v %+v", ev, m)
 	}
 }
