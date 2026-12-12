@@ -323,6 +323,7 @@ func run() int {
 	}
 	openDashboard := func() { open(srv.AppURL()) }
 	openEditor := func() { open(srv.EditorURL()) }
+	openLogs := func() { open(srv.LogsURL()) }
 	first := !*autostart && !*noOpen
 
 	// Запрос версии — в самом конце запуска, когда всё остальное уже поднялось (при падении раньше его не будет),
@@ -405,6 +406,7 @@ func run() int {
 			OnOpenDashboard: openDashboard,
 			Autostart:       platform.Autostart(),
 			OnOpenEditor:    openEditor,
+			OnOpenLogs:      openLogs,
 			OnOpenData:      func() { _ = platform.OpenTarget(p.DataDir) },
 			OnToggleAutostart: func() {
 				if cur := platform.Autostart(); cur != nil {
